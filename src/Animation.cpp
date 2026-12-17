@@ -13,6 +13,7 @@
 #define SYMMETRIC_CASCADING 3
 #define SINGLE_CEPTRUM 1
 #define SIGMA_FINAL_GAUSSIAN 0.2
+#define USE_GAUSSIAN_FILTERING false
 
 static int tentacles[] = {23, 17, 13, 20, 23, 17, 19, 3};
 static constexpr int numTentacles = 8;
@@ -158,16 +159,12 @@ void displayAnimation() {
       for (int j = 0; j < NUMPIXELS; j++) {
         if (j <= round(NUMPIXELS * visualsVal)) {
           strip.SetPixelColor(j,RgbColor(255, 0, 0));
-          //pixels.setPixelColor(j, 255, 0, 0);
         } else {
           strip.SetPixelColor(j,RgbColor(0, 0, 0));
-          //pixels.setPixelColor(j, 0, 0, 0);
         }
       }
     }
   }
-  //if (!printGraph)
-    //Serial.print("\n");
 
   if (printGraph && nonPrintCycles >= printEvery) {
     nonPrintCycles = 0;
@@ -195,30 +192,12 @@ void displayAnimation() {
   speedAccumulator = fmaxf(0.0f, speedAccumulator - animationSteps);
   if (animationSteps == 0) {
     return;
+  } else {
+    rNew = strongestFrame.r;
+    gNew = strongestFrame.g;
+    bNew = strongestFrame.b;
+    strongestFrameScore = -1.0f;
   }
-
-  rNew = strongestFrame.r;
-  gNew = strongestFrame.g;
-  bNew = strongestFrame.b;
-  strongestFrameScore = -1.0f;
-
-/*  if(rNew + bNew + gNew > 180 * 3){
-    rNew/= 10;
-    gNew/= 10;
-    bNew/= 10;
-  }*/
-
-  ///TODO: Figure out what this was intended for and if we need it maybe
-  // 17/12/2026: I think this was to make more contrast by ignoring little values
-  // if (rMax < 0.4) {
-  //   rNew = 0;
-  // }
-  // if (gMax < 0.5) {
-  //   gNew = 0;
-  // }
-  // if (bMax < 0.3) {
-  //   bNew = 0;
-  // }
 
   if (!printGraph && debug_arduino_filtering) {
 
@@ -245,6 +224,8 @@ void displayAnimation() {
   }
   //make copy of pixel array (needed for filtering only)
   std::copy(pixelArray, pixelArray + NUMPIXELS, pixelArrayOld);
+  //if animation steps is 0, then no update is needed, otherwise update the pixel array with the new values
+  //runs more than once if the animation speed is high, which is fine since fft is run at 60Hz and faster updates are not needed
   for (int step = 0; step < animationSteps; ++step) {
     switch (outputMode) {
       case LINE_CASCADING:
@@ -287,11 +268,13 @@ void displayAnimation() {
   }
 
   //apply gaussian filter for each colour
-
-  //gaussianFilter.filter(reds, NUMPIXELS);
-  //gaussianFilter.filter(greens, NUMPIXELS);
-  //gaussianFilter.filter(blues, NUMPIXELS);
-
+  #if (USE_GAUSSIAN_FILTERING) {
+    gaussianFilter.filter(reds, NUMPIXELS);
+    gaussianFilter.filter(greens, NUMPIXELS);
+    gaussianFilter.filter(blues, NUMPIXELS);
+  }
+  #endif
+  
   for (int i = 0; i < NUMPIXELS; i++) {
 
     strip.SetPixelColor(i,RgbColor(reds[i], greens[i],  blues[i]));
@@ -365,8 +348,6 @@ void stripBootAnimation(){
     delay(10);
   }
   strip.ClearTo(RgbColor(0,0,0));
-  RgbColor evenTent(128, 0, 0);
-  RgbColor oddTent(0, 128, 0);
   for(int i = 0; i < NUMPIXELS; i ++){
     if(i % 8 == 0){
       strip.SetPixelColor(i, RgbColor(255,0,0));
