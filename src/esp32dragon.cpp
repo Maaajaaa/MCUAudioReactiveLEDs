@@ -103,15 +103,21 @@ static signed short sampleBuffer[sample_buffer_size];
 //inspired by
 //https://forum.edgeimpulse.com/t/error-compiling-arduino-library-for-xiao-esp32s3-sense/8901
 //kept becuase its need
-/** Audio buffers, pointers and selectors */
+
+//buffer for the microphone input, double buffered to allow for processing while recording
+enum BufferState : uint8_t { FREE, FILLING, READY, PROCESSING };
+
 typedef struct {
   signed short *buffers[2];
-  unsigned char selectedBufferIndex;
-  unsigned char selectedBufferReady;
-  unsigned int selectedBufferLen;
 } captureBuffers_t;
 
 static captureBuffers_t captureBuf;
+
+static BufferState bufferState[2] = { FILLING, FREE };
+static int fillingBuffer = 0;
+static uint32_t fillingLength = 0;
+static uint32_t droppedSamples = 0;
+static portMUX_TYPE bufferMux = portMUX_INITIALIZER_UNLOCKED;
 static bool record_ready = false;
 
 /* NEOPIXEL STUFF -----------------------------------------------------------------*/
@@ -203,13 +209,13 @@ void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventTyp
 void initNetworkFeaturesBlocking();
 void updateServerData();
 
-static bool waitUntilCaptureBufferFull(void);
+static bool waitUntilCaptureBufferFull(uint8_t *bufferIndex);
 static bool startRecordingToBufferInNewThread(uint32_t n_samples);
 static int i2s_init(uint32_t sampling_rate);
 static int i2s_deinit(void);
 
 void displayAnimation();
-void runDSP();
+void runDSP(uint8_t bufferIndex);
 RGBColour lowPassFilterRGB(RGBColour rgbColourCurrent, RGBColour rgbColourLast);
 
 /**
@@ -271,13 +277,14 @@ void setup() {
 void loop() {
   //fill the buffer first, so we have data to begin with
   //capturing will continue while said data is processed
-  bool result = waitUntilCaptureBufferFull();
+  uint8_t bufferIndex;
+  bool result = waitUntilCaptureBufferFull(&bufferIndex);
   if (!result) {
     Serial.printf("ERR: Failed to record audio...\n");
     return;
   }
   //run signal processing
-  runDSP();
+  runDSP(bufferIndex);
 
   //show the output
   displayAnimation();
@@ -288,16 +295,23 @@ void loop() {
   #endif
 }
 
-void runDSP(){
+void runDSP(uint8_t bufferIndex){
   static int notPrintedFor = 0;
   unsigned int start_dsp = dsp_get_cpu_cycle_count();
   //apply hamming window and copy over "old" data
   for(u16_t i = 0; i < FFT_SLICE_SIZE; i++){
     //even indices (and 0) get the value
-    fftInOut[i*2] = captureBuf.buffers[captureBuf.selectedBufferIndex ^ 1][i] * window [i];
+    //multiply by 8 to scale the values up (otherwise the sound is too quiet)
+    fftInOut[i*2] = captureBuf.buffers[bufferIndex][i] * window [i] * 8.0f;
     //odd indices are the complex part and thus 0
     fftInOut[i*2+1] = 0;
   }
+
+  // The FFT input is now local, so the captured frame can be reused.
+  portENTER_CRITICAL(&bufferMux);
+  bufferState[bufferIndex] = FREE;
+  portEXIT_CRITICAL(&bufferMux);
+
   esp_err_t ret;
   //run FFT
   ret = dsps_fft2r_fc32(fftInOut, FFT_SIZE);
@@ -583,13 +597,41 @@ void displayAnimation() {
 }
 
 static void audio_inference_callback(uint32_t n_bytes) {
-  for (int i = 0; i < n_bytes >> 1; i++) {
-    captureBuf.buffers[captureBuf.selectedBufferIndex][captureBuf.selectedBufferLen++] = sampleBuffer[i];
+  const uint32_t sampleCount = n_bytes / sizeof(sampleBuffer[0]);
 
-    if (captureBuf.selectedBufferLen >= FFT_SLICE_SIZE) {
-      captureBuf.selectedBufferIndex ^= 1;
-      captureBuf.selectedBufferLen = 0;
-      captureBuf.selectedBufferReady = 1;
+  for (uint32_t i = 0; i < sampleCount; ++i) {
+    if (fillingBuffer < 0) {
+      int freeBuffer = -1;
+
+      // Check for a released buffer only when capture has no current buffer.
+      portENTER_CRITICAL(&bufferMux);
+      for (int b = 0; b < 2; ++b) {
+        if (bufferState[b] == FREE) {
+          freeBuffer = b;
+          break;
+        }
+      }
+      if (freeBuffer >= 0) {
+        fillingBuffer = freeBuffer;
+        fillingLength = 0;
+        bufferState[freeBuffer] = FILLING;
+      }
+      portEXIT_CRITICAL(&bufferMux);
+    }
+
+    if (fillingBuffer < 0) {
+      ++droppedSamples;
+      continue; // Don't overwrite a ready or processing frame.
+    }
+
+    captureBuf.buffers[fillingBuffer][fillingLength++] = sampleBuffer[i];
+
+    if (fillingLength == FFT_SLICE_SIZE) {
+      portENTER_CRITICAL(&bufferMux);
+      bufferState[fillingBuffer] = READY;
+      fillingBuffer = -1;
+      fillingLength = 0;
+      portEXIT_CRITICAL(&bufferMux);
     }
   }
 }
@@ -609,13 +651,10 @@ static void capture_samples(void *arg) {
     } else {
       if (bytes_read < i2s_bytes_to_read) {
         Serial.printf("Partial I2S read");
+      }else{
+        //only send callback when we have a full buffer, otherwise we may get callbacks with partial data
+        audio_inference_callback(i2s_bytes_to_read);
       }
-
-      // scale the data (otherwise the sound is too quiet)
-      for (int x = 0; x < i2s_bytes_to_read / 2; x++) {
-        sampleBuffer[x] = (int16_t)(sampleBuffer[x]) * 8;
-      }
-      audio_inference_callback(i2s_bytes_to_read);
     }
   }
   vTaskDelete(NULL);
@@ -642,9 +681,11 @@ static bool startRecordingToBufferInNewThread(uint32_t n_samples) {
     return false;
   }
 
-  captureBuf.selectedBufferIndex = 0;
-  captureBuf.selectedBufferLen = 0;
-  captureBuf.selectedBufferReady = 0;
+  bufferState[0] = FILLING;
+  bufferState[1] = FREE;
+  fillingBuffer = 0;
+  fillingLength = 0;
+  droppedSamples = 0;
 
   if (i2s_init(SAMPLE_RATE)) {
     Serial.printf("Failed to start I2S!");
@@ -664,21 +705,31 @@ static bool startRecordingToBufferInNewThread(uint32_t n_samples) {
  *
  * @return     True when finished
  */
-static bool waitUntilCaptureBufferFull(void) {
-  bool ret = true;
-
-  if (captureBuf.selectedBufferReady == 1) {
-    Serial.printf(
-      "Error sample buffer overrun. Decrease the number of slices per model window\n");
-    ret = false;
+static bool waitUntilCaptureBufferFull(uint8_t *bufferIndex) {
+  if (bufferIndex == NULL) {
+    return false;
   }
 
-  while (captureBuf.selectedBufferReady == 0) {
+  while (true) {
+    bool foundReadyBuffer = false;
+
+    portENTER_CRITICAL(&bufferMux);
+    for (uint8_t i = 0; i < 2; ++i) {
+      if (bufferState[i] == READY) {
+        bufferState[i] = PROCESSING;
+        *bufferIndex = i;
+        foundReadyBuffer = true;
+        break;
+      }
+    }
+    portEXIT_CRITICAL(&bufferMux);
+
+    if (foundReadyBuffer) {
+      return true;
+    }
+
     delay(1);
   }
-
-  captureBuf.selectedBufferReady = 0;
-  return true;
 }
 
 /**
