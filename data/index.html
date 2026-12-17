@@ -51,7 +51,7 @@ src="/chart.js@4.5.0">
   </div>
   <h2>EQ curve (A-weighted)</h2>
   <canvas id="gainCurve" aria-label="Interactive per-band gain curve"></canvas>
-  <p class="curve-help">Drag from either end to draw across all bands. Tap a point to adjust one band. Gain: 0–4×.</p>
+  <p class="curve-help">Drag from either end to draw across all bands. Tap a point to adjust one band. Gain: 0 - 4x.</p>
 </body>
 
 
@@ -61,6 +61,7 @@ let myBarChart;
 let bandGains = [];
 let targetSpectrum = [];
 let displayedSpectrum = [];
+let shadowSpectrum = [];
 let curveCanvas;
 let curveContext;
 let curvePointer = null;
@@ -72,6 +73,7 @@ function createSpectrumChart(bands) {
   bandGains = bands.map(band => Number(band.gain));
   targetSpectrum = new Array(bands.length).fill(0);
   displayedSpectrum = new Array(bands.length).fill(0);
+  shadowSpectrum = new Array(bands.length).fill(0);
 
   const ctx = document.getElementById('myBarChart').getContext('2d');
   myBarChart = new Chart(ctx, {
@@ -92,9 +94,14 @@ function createSpectrumChart(bands) {
       maintainAspectRatio: false,
       scales: {
         x: { ticks: { autoSkip: true, maxTicksLimit: 16 } },
-        y: { beginAtZero: true }
+        y: {
+          min: 0,
+          max: 4096,
+          beginAtZero: true
+        }
       }
-    }
+    },
+    plugins: [dimmingShadowPlugin]
   });
 
   curveCanvas = document.getElementById('gainCurve');
@@ -107,6 +114,33 @@ function createSpectrumChart(bands) {
   curveCanvas.addEventListener('pointercancel', endCurvePointer);
   scheduleChartUpdate();
 }
+
+const dimmingShadowPlugin = {
+  id: 'dimmingShadow',
+  beforeDatasetsDraw(chart) {
+    const meta = chart.getDatasetMeta(0);
+    const yScale = chart.scales.y;
+    const context = chart.ctx;
+
+    context.save();
+    context.shadowColor = 'rgba(75, 192, 192, 0.32)';
+    context.shadowBlur = 12;
+    context.fillStyle = 'rgba(75, 192, 192, 0.12)';
+
+    meta.data.forEach((bar, index) => {
+      if (shadowSpectrum[index] <= displayedSpectrum[index] + 0.01) return;
+      const { x, base, width } = bar.getProps(['x', 'base', 'width'], true);
+      const shadowValue = Math.min(shadowSpectrum[index], yScale.max);
+      const shadowY = yScale.getPixelForValue(shadowValue);
+      const shadowHeight = Math.max(0, base - shadowY);
+      if (shadowHeight > 0) {
+        context.fillRect(x - width / 2, shadowY, width, shadowHeight);
+      }
+    });
+
+    context.restore();
+  }
+};
 
 function resizeGainCurve() {
   if (!curveCanvas) return;
@@ -147,7 +181,7 @@ function drawGainCurve() {
     curveContext.lineTo(bounds.right, y);
     curveContext.stroke();
     curveContext.fillStyle = '#c3cdd5';
-    curveContext.fillText(`${gain}×`, bounds.left - 8, y);
+    curveContext.fillText(`${gain}x`, bounds.left - 8, y);
   }
 
   const xFor = index => bounds.left +
@@ -258,6 +292,7 @@ function updateSpectrumChart(timestamp) {
   const elapsed = lastFrameTime === 0 ? 0 : timestamp - lastFrameTime;
   lastFrameTime = timestamp;
   const release = 1 - Math.exp(-elapsed / 180);
+  const shadowRelease = 1 - Math.exp(-elapsed / 650);
   let changed = false;
 
   for (let i = 0; i < targetSpectrum.length; i += 1) {
@@ -266,6 +301,16 @@ function updateSpectrumChart(timestamp) {
     const next = target >= current ? target : current + (target - current) * release;
     if (Math.abs(next - current) > 0.01) changed = true;
     displayedSpectrum[i] = next;
+
+    const previousShadow = shadowSpectrum[i];
+    const nextShadow = next >= previousShadow
+        ? next
+        : previousShadow + (next - previousShadow) * shadowRelease;
+    if (Math.abs(nextShadow - next) > 0.01 ||
+        Math.abs(nextShadow - previousShadow) > 0.01) {
+      changed = true;
+    }
+    shadowSpectrum[i] = nextShadow;
   }
   myBarChart.data.datasets[0].data = displayedSpectrum;
   myBarChart.update('none');
