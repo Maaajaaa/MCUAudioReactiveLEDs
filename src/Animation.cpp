@@ -16,7 +16,7 @@
 static int tentacles[] = {23, 17, 13, 20, 23, 17, 19, 3};
 static constexpr int numTentacles = 8;
 static const int PIN_NEO_PIXEL = 2;
-static NeoPixelBus<NeoRgbwFeature, NeoEsp32I2s0Sk6812Method> strip(NUMPIXELS, PIN_NEO_PIXEL);
+static NeoPixelBus<NeoGrbwFeature, NeoEsp32I2s0Sk6812Method> strip(NUMPIXELS, PIN_NEO_PIXEL);
 
 static bool printGraph = false;
 static int nonPrintCycles = 0;
@@ -244,7 +244,7 @@ void displayAnimation() {
 
   for (int i = 0; i < NUMPIXELS; i++) {
 
-    strip.SetPixelColor(i,RgbColor(reds[i], greens[i]*0,  blues[i]));
+    strip.SetPixelColor(i,RgbColor(reds[i], greens[i],  blues[i]));
   }
 
   // Send the updated pixel colors to the hardware.
