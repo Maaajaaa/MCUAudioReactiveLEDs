@@ -4,6 +4,7 @@
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 #include <LittleFS.h>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <secrets.h>
@@ -36,6 +37,32 @@ static void sendTypedArray(ArrayType type, const T *data, size_t count) {
   free(buffer);
 }
 
+static void handleSpectrumGainMessage(const uint8_t *data, size_t length) {
+  if (data == nullptr || length < 5 || length >= 48 || data[0] != 'G' ||
+      data[1] != ':') {
+    return;
+  }
+
+  char message[48];
+  memcpy(message, data, length);
+  message[length] = '\0';
+
+  char *indexEnd = nullptr;
+  const long index = strtol(message + 2, &indexEnd, 10);
+  if (indexEnd == message + 2 || *indexEnd != ':') {
+    Serial.println("Rejected invalid spectrum gain message");
+    return;
+  }
+
+  char *gainEnd = nullptr;
+  const float gain = strtof(indexEnd + 1, &gainEnd);
+  if (gainEnd == indexEnd + 1 || *gainEnd != '\0' || !std::isfinite(gain) ||
+      index < 0 || index >= getSpectrumBinCount() ||
+      !setSpectrumBandGain(static_cast<uint16_t>(index), gain)) {
+    Serial.println("Rejected invalid spectrum gain message");
+  }
+}
+
 void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
     if (type == WS_EVT_CONNECT) {
         Serial.printf("Browser connected! Client ID: %u\n", client->id());
@@ -44,8 +71,11 @@ void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventTyp
         Serial.printf("Browser disconnected! Client ID: %u\n", client->id());
     }
     else if (type == WS_EVT_DATA) {
-        // Handle data sent from the browser to the ESP32 here
-        Serial.printf("Received data from browser: %s\n", (char*)data);
+        AwsFrameInfo *info = static_cast<AwsFrameInfo *>(arg);
+        if (info != nullptr && info->final && info->index == 0 &&
+            info->len == len && info->opcode == WS_TEXT) {
+          handleSpectrumGainMessage(data, len);
+        }
     }
 }
 
@@ -88,26 +118,28 @@ void initNetworkFeaturesBlocking(){
   });
   server.on("/spectrum-config", HTTP_GET, [](AsyncWebServerRequest *request){
     AsyncResponseStream *response = request->beginResponseStream("application/json");
-    response->print("{\"labels\":[");
+    response->print("{\"bands\":[");
     for (uint16_t i = 0; i < getSpectrumBinCount(); ++i) {
       if (i > 0) {
         response->print(",");
       }
       const float lowHz = getSpectrumBinLowHz(i);
       const float highHz = getSpectrumBinHighHz(i);
+      response->print("{\"label\":\"");
       if (highHz < 1000.0f) {
-        response->print("\"");
         response->print(String(lowHz, 0));
         response->print("-");
         response->print(String(highHz, 0));
-        response->print(" Hz\"");
+        response->print(" Hz");
       } else {
-        response->print("\"");
         response->print(String(lowHz / 1000.0f, 1));
         response->print("-");
         response->print(String(highHz / 1000.0f, 1));
-        response->print(" kHz\"");
+        response->print(" kHz");
       }
+      response->print("\",\"gain\":");
+      response->print(String(getSpectrumBandGain(i), 2));
+      response->print("}");
     }
     response->print("]}");
     request->send(response);

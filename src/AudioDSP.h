@@ -16,3 +16,5 @@ void runDSP(uint8_t bufferIndex);
 uint16_t getSpectrumBinCount();
 float getSpectrumBinLowHz(uint16_t index);
 float getSpectrumBinHighHz(uint16_t index);
+float getSpectrumBandGain(uint16_t index);
+bool setSpectrumBandGain(uint16_t index, float gain);

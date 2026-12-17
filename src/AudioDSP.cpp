@@ -10,6 +10,7 @@ static_assert(LOG_BIN_COUNT == 0 || LOG_BIN_COUNT <= MAX_SPECTRUM_BINS,
 
 static float fftInOut[FFT_SIZE * 2];
 static float window[FFT_SIZE];
+static float aWeighting[FFT_SIZE / 2];
 float phaseAngles[FFT_SIZE / 2];
 float energies[MAX_SPECTRUM_BINS];
 bool debug_dsp = false;
@@ -19,6 +20,25 @@ static constexpr uint16_t spectrumBinCount =
     LOG_BIN_COUNT == 0 ? MAX_SPECTRUM_BINS : LOG_BIN_COUNT;
 static uint16_t spectrumStartBin[spectrumBinCount];
 static uint16_t spectrumEndBin[spectrumBinCount];
+static float spectrumBandGains[spectrumBinCount];
+static portMUX_TYPE spectrumGainMux = portMUX_INITIALIZER_UNLOCKED;
+
+static constexpr float MIN_SPECTRUM_GAIN = 0.0f;
+static constexpr float MAX_SPECTRUM_GAIN = 4.0f;
+
+static float aWeightingGain(float frequencyHz) {
+  const float frequencySquared = frequencyHz * frequencyHz;
+  const float numerator = 12194.0f * 12194.0f *
+                          frequencySquared * frequencySquared;
+  const float denominator =
+      (frequencySquared + 20.6f * 20.6f) *
+      sqrtf((frequencySquared + 107.7f * 107.7f) *
+            (frequencySquared + 737.9f * 737.9f)) *
+      (frequencySquared + 12194.0f * 12194.0f);
+  const float response = numerator / denominator;
+  const float decibels = 20.0f * log10f(response) + 2.0f;
+  return powf(10.0f, decibels / 20.0f);
+}
 
 uint16_t getSpectrumBinCount() {
   return spectrumBinCount;
@@ -38,6 +58,29 @@ float getSpectrumBinHighHz(uint16_t index) {
   return (spectrumEndBin[index] - 1) * static_cast<float>(SAMPLE_RATE) / FFT_SIZE;
 }
 
+float getSpectrumBandGain(uint16_t index) {
+  if (index >= spectrumBinCount) {
+    return 0.0f;
+  }
+
+  portENTER_CRITICAL(&spectrumGainMux);
+  const float gain = spectrumBandGains[index];
+  portEXIT_CRITICAL(&spectrumGainMux);
+  return gain;
+}
+
+bool setSpectrumBandGain(uint16_t index, float gain) {
+  if (index >= spectrumBinCount || !std::isfinite(gain) ||
+      gain < MIN_SPECTRUM_GAIN || gain > MAX_SPECTRUM_GAIN) {
+    return false;
+  }
+
+  portENTER_CRITICAL(&spectrumGainMux);
+  spectrumBandGains[index] = gain;
+  portEXIT_CRITICAL(&spectrumGainMux);
+  return true;
+}
+
 bool initializeDSP() {
   esp_err_t ret = dsps_fft2r_init_fc32(nullptr, FFT_SIZE);
   if (ret != ESP_OK) {
@@ -52,6 +95,14 @@ bool initializeDSP() {
   }
 
   dsps_wind_hann_f32(window, FFT_SIZE);
+  for (uint16_t bin = 1; bin < FFT_SIZE / 2; ++bin) {
+    const float frequency = bin * static_cast<float>(SAMPLE_RATE) / FFT_SIZE;
+    aWeighting[bin] = aWeightingGain(frequency);
+  }
+
+  for (uint16_t band = 0; band < spectrumBinCount; ++band) {
+    spectrumBandGains[band] = 1.0f;
+  }
 
   if (LOG_BIN_COUNT == 0) {
     for (uint16_t i = 0; i < spectrumBinCount; ++i) {
@@ -132,9 +183,11 @@ void runDSP(uint8_t bufferIndex){
     for (uint16_t bin = firstBin; bin < endBin; ++bin) {
       const float real = fftInOut[bin * 2];
       const float imaginary = fftInOut[bin * 2 + 1];
-      magnitudeSum += sqrtf(real * real + imaginary * imaginary);
+      const float magnitude = sqrtf(real * real + imaginary * imaginary);
+      magnitudeSum += magnitude * aWeighting[bin];
     }
-    energies[band] = magnitudeSum / (endBin - firstBin);
+    energies[band] = magnitudeSum / (endBin - firstBin) *
+                     getSpectrumBandGain(band);
   }
 
   //Convert one complex vector with length N/2 to one real spectrum vector with length N/2

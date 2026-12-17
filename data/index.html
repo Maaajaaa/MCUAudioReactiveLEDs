@@ -22,6 +22,22 @@ src="/chart.js@4.5.0">
       font-size: 2.5rem;
       text-align: center;
     }
+    #bandControls {
+      max-width: 800px;
+      margin: 24px auto;
+      padding: 0 12px;
+    }
+    .band-control {
+      display: grid;
+      grid-template-columns: minmax(110px, 1fr) 3fr 48px;
+      gap: 12px;
+      align-items: center;
+      margin: 6px 0;
+      font: 14px Arial, sans-serif;
+    }
+    .band-control input {
+      width: 100%;
+    }
   </style>
 </head>
 <body>
@@ -29,14 +45,18 @@ src="/chart.js@4.5.0">
   <div style="width: 600px; margin: auto;">
       <canvas id="myBarChart"></canvas>
   </div>
+  <h2>Band gains (A-weighted)</h2>
+  <div id="bandControls"></div>
 </body>
 
 
 <script>
 
 let myBarChart;
+let bandGainControls = [];
 
-function createSpectrumChart(labels) {
+function createSpectrumChart(bands) {
+  const labels = bands.map(band => band.label);
   const ctx = document.getElementById('myBarChart').getContext('2d');
   myBarChart = new Chart(ctx, {
     type: 'bar',
@@ -60,6 +80,35 @@ function createSpectrumChart(labels) {
         }
     }
   });
+
+  const controls = document.getElementById('bandControls');
+  bands.forEach((band, index) => {
+    const row = document.createElement('label');
+    row.className = 'band-control';
+
+    const name = document.createElement('span');
+    name.textContent = band.label;
+
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = '0';
+    slider.max = '4';
+    slider.step = '0.05';
+    slider.value = String(band.gain);
+    slider.setAttribute('aria-label', `Gain for ${band.label}`);
+
+    const value = document.createElement('output');
+    value.value = Number(slider.value).toFixed(2);
+
+    slider.addEventListener('input', () => {
+      value.value = Number(slider.value).toFixed(2);
+      sendDataToESP32(`G:${index}:${slider.value}`);
+    });
+
+    row.append(name, slider, value);
+    controls.append(row);
+    bandGainControls.push(slider);
+  });
 }
 
 // Replace with your ESP32's actual IP address
@@ -73,6 +122,9 @@ function initWebSocket() {
     
     websocket.onopen = function(event) {
         console.log("Connected! Latency penalty is now 0ms.");
+        bandGainControls.forEach((slider, index) => {
+          sendDataToESP32(`G:${index}:${slider.value}`);
+        });
     };
     
     websocket.onclose = function(event) {
@@ -133,8 +185,8 @@ window.addEventListener('load', async function() {
   try {
     const response = await fetch('/spectrum-config');
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const { labels } = await response.json();
-    createSpectrumChart(labels);
+    const { bands } = await response.json();
+    createSpectrumChart(bands);
     initWebSocket();
   } catch (error) {
     console.error('Unable to load spectrum configuration:', error);
@@ -143,7 +195,7 @@ window.addEventListener('load', async function() {
 
 // Function to send data back to the ESP32 instantly
 function sendDataToESP32(message) {
-    if (websocket.readyState === WebSocket.OPEN) {
+    if (websocket && websocket.readyState === WebSocket.OPEN) {
         websocket.send(message); // Flies across the open socket with no handshake
     }
 }
