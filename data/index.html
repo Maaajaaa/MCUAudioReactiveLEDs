@@ -34,32 +34,17 @@ src="/chart.js@4.5.0">
 
 <script>
 
-///number of bands to show
-const numBandsToShow = 64;
-//number of fft bands
-const fftSize = 1024;
-const fftSampleRate = 50000;
-const fftSpacing = fftSampleRate/fftSize;
-let eqBands = new Array(numBandsToShow);
-for(let i = 0; i < numBandsToShow; i++){
-  if(fftSpacing*(i+1) < 1000){
-    eqBands[i] = Math.round(fftSpacing*(i+1)) + " Hz";
-  }else{
-    eqBands[i] = Math.round(fftSpacing*(i+1)/100)/10 + " kHz";
-  }
-}
+let myBarChart;
 
-// Select the canvas element
-const ctx = document.getElementById('myBarChart').getContext('2d');
-
-// Create the bar graph
-const myBarChart = new Chart(ctx, {
+function createSpectrumChart(labels) {
+  const ctx = document.getElementById('myBarChart').getContext('2d');
+  myBarChart = new Chart(ctx, {
     type: 'bar',
     data: {
-        labels: eqBands, // X-Axis
+        labels: labels,
         datasets: [{
-            label: 'Energies ($)',
-            data: new Array(numBandsToShow).fill(5.5), // Y-Axis values
+            label: 'Average FFT magnitude',
+            data: new Array(labels.length).fill(0),
             backgroundColor: 'rgba(75, 192, 192, 0.2)', // Bar color
             borderColor: 'rgba(75, 192, 192, 1)', // Border color
             borderWidth: 1
@@ -70,27 +55,12 @@ const myBarChart = new Chart(ctx, {
         responsive: true,
         scales: {
             y: {
-                beginAtZero: true,
-                max: 4096
+                beginAtZero: true
             }
         }
     }
-});
-
-setInterval(function ( ) {
-  var xhttp = new XMLHttpRequest();
-  xhttp.onreadystatechange = function() {
-    if (this.readyState == 4 && this.status == 200) {
-      var x = (new Date()).getTime(),
-          y = parseFloat(this.responseText);
-      //console.log(this.responseText);
-      myBarChart.data.datasets[0].data[0] = this.responseText;
-      myBarChart.update();
-    }
-  };
-  xhttp.open("GET", "/temperature", true);
-  xhttp.send();
-}, 1000000000 ) ; //50ms would be 20 updates per secondW
+  });
+}
 
 // Replace with your ESP32's actual IP address
 const espIP = window.location.hostname //"192.168.1.50"; 
@@ -114,6 +84,7 @@ function initWebSocket() {
     
     // This triggers instantly (1-3ms) when the ESP32 calls ws.textAll()
     websocket.onmessage = function(event) {
+        if (!myBarChart) return;
         if (!(event.data instanceof ArrayBuffer)){
           console.log("invaid type received", typeof(event.data))
           return;
@@ -148,11 +119,7 @@ function initWebSocket() {
         console.log(`Received ${array.length} items:`, array);
 
         //console.log("Got Data of type", typeof(event.data));
-        for(const [i, value] of array.entries()){
-          if(i < myBarChart.data.datasets[0].data.length){
-            myBarChart.data.datasets[0].data[i] = array[i];
-          }
-        }
+        myBarChart.data.datasets[0].data = Array.from(array).slice(0, myBarChart.data.labels.length);
         myBarChart.update();
         // Update your UI or chart here
     };
@@ -162,8 +129,17 @@ function initWebSocket() {
     };
 }
 
-// Call this when your web page loads
-window.addEventListener('load', initWebSocket);
+window.addEventListener('load', async function() {
+  try {
+    const response = await fetch('/spectrum-config');
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const { labels } = await response.json();
+    createSpectrumChart(labels);
+    initWebSocket();
+  } catch (error) {
+    console.error('Unable to load spectrum configuration:', error);
+  }
+});
 
 // Function to send data back to the ESP32 instantly
 function sendDataToESP32(message) {

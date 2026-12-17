@@ -1,0 +1,189 @@
+#include "AudioDSP.h"
+
+#include <Arduino.h>
+#include <cmath>
+#include "esp_dsp.h"
+#include "AudioInput.h"
+
+static_assert(LOG_BIN_COUNT == 0 || LOG_BIN_COUNT <= MAX_SPECTRUM_BINS,
+              "LOG_BIN_COUNT must be 0 or no greater than the available FFT bins");
+
+static float fftInOut[FFT_SIZE * 2];
+static float window[FFT_SIZE];
+float phaseAngles[FFT_SIZE / 2];
+float energies[MAX_SPECTRUM_BINS];
+bool debug_dsp = false;
+bool debug_filterbank_outputs = false;
+
+static constexpr uint16_t spectrumBinCount =
+    LOG_BIN_COUNT == 0 ? MAX_SPECTRUM_BINS : LOG_BIN_COUNT;
+static uint16_t spectrumStartBin[spectrumBinCount];
+static uint16_t spectrumEndBin[spectrumBinCount];
+
+uint16_t getSpectrumBinCount() {
+  return spectrumBinCount;
+}
+
+float getSpectrumBinLowHz(uint16_t index) {
+  if (index >= spectrumBinCount) {
+    return 0.0f;
+  }
+  return spectrumStartBin[index] * static_cast<float>(SAMPLE_RATE) / FFT_SIZE;
+}
+
+float getSpectrumBinHighHz(uint16_t index) {
+  if (index >= spectrumBinCount) {
+    return 0.0f;
+  }
+  return (spectrumEndBin[index] - 1) * static_cast<float>(SAMPLE_RATE) / FFT_SIZE;
+}
+
+bool initializeDSP() {
+  esp_err_t ret = dsps_fft2r_init_fc32(nullptr, FFT_SIZE);
+  if (ret != ESP_OK) {
+    Serial.printf("Not possible to initialize FFT2R. Error = %i", ret);
+    return false;
+  }
+
+  ret = dsps_fft4r_init_fc32(nullptr, FFT_SIZE);
+  if (ret != ESP_OK) {
+    Serial.printf("Not possible to initialize FFT4R. Error = %i", ret);
+    return false;
+  }
+
+  dsps_wind_hann_f32(window, FFT_SIZE);
+
+  if (LOG_BIN_COUNT == 0) {
+    for (uint16_t i = 0; i < spectrumBinCount; ++i) {
+      spectrumStartBin[i] = i + 1;
+      spectrumEndBin[i] = i + 2;
+    }
+  } else {
+    const float maxBinExclusive = FFT_SIZE / 2.0f;
+    const float logMaxBin = logf(maxBinExclusive);
+    uint16_t previousEdge = 1;
+    for (uint16_t i = 0; i < spectrumBinCount; ++i) {
+      const uint16_t bandsRemaining = spectrumBinCount - i - 1;
+      const float fraction = static_cast<float>(i + 1) / spectrumBinCount;
+      uint16_t nextEdge = static_cast<uint16_t>(
+          roundf(expf(logMaxBin * fraction)));
+      const uint16_t latestAllowedEdge =
+          static_cast<uint16_t>(FFT_SIZE / 2) - bandsRemaining;
+      if (nextEdge <= previousEdge) {
+        nextEdge = previousEdge + 1;
+      }
+      if (nextEdge > latestAllowedEdge) {
+        nextEdge = latestAllowedEdge;
+      }
+
+      spectrumStartBin[i] = previousEdge;
+      spectrumEndBin[i] = nextEdge;
+      previousEdge = nextEdge;
+    }
+  }
+
+  return true;
+}
+
+void runDSP(uint8_t bufferIndex){
+  const int16_t *samples = getCaptureBuffer(bufferIndex);
+  if (samples == nullptr) {
+    releaseCaptureBuffer(bufferIndex);
+    return;
+  }
+
+  static int notPrintedFor = 0;
+  unsigned int start_dsp = dsp_get_cpu_cycle_count();
+  //apply hamming window and copy over "old" data
+  for(uint32_t i = 0; i < FFT_SLICE_SIZE; i++){
+    //even indices (and 0) get the value
+    //multiply by 8 to scale the values up (otherwise the sound is too quiet)
+    fftInOut[i*2] = samples[i] * window [i] * 8.0f;
+    //odd indices are the complex part and thus 0
+    fftInOut[i*2+1] = 0;
+  }
+
+  // The FFT input is now local, so the captured frame can be reused.
+  releaseCaptureBuffer(bufferIndex);
+
+  esp_err_t ret;
+  //run FFT
+  ret = dsps_fft2r_fc32(fftInOut, FFT_SIZE);
+  if (ret  != ESP_OK) {
+    Serial.printf("FAILED to run FFT4R. Error = %i", ret);
+    return;
+  }
+  // Bit reverse
+  ret = dsps_bit_rev2r_fc32(fftInOut, FFT_SIZE);
+  if (ret  != ESP_OK) {
+    Serial.printf("FAILED to run dsps_bit_rev4r_fc32. Error = %i", ret);
+    return;
+  }
+
+  // Ignore DC and the mirrored half of the real-valued spectrum.
+  for (uint16_t bin = 1; bin < FFT_SIZE / 2; ++bin) {
+    phaseAngles[bin] = atan2f(fftInOut[bin * 2 + 1], fftInOut[bin * 2]);
+  }
+
+  for (uint16_t band = 0; band < spectrumBinCount; ++band) {
+    float magnitudeSum = 0.0f;
+    const uint16_t firstBin = spectrumStartBin[band];
+    const uint16_t endBin = spectrumEndBin[band];
+    for (uint16_t bin = firstBin; bin < endBin; ++bin) {
+      const float real = fftInOut[bin * 2];
+      const float imaginary = fftInOut[bin * 2 + 1];
+      magnitudeSum += sqrtf(real * real + imaginary * imaginary);
+    }
+    energies[band] = magnitudeSum / (endBin - firstBin);
+  }
+
+  //Convert one complex vector with length N/2 to one real spectrum vector with length N/2
+  ret = dsps_cplx2real_fc32(fftInOut, FFT_SIZE);
+  if (ret  != ESP_OK) {
+    Serial.printf("FAILED to run dsps_cplx2real_fc32. Error = %i", ret);
+    return;
+  }
+
+  unsigned int end_dsp = dsp_get_cpu_cycle_count();
+
+  if(debug_dsp){
+    Serial.print("FFT-bin phase:");
+    for (uint16_t bin = 1; bin < 16; ++bin) {
+      const float frequency = bin * static_cast<float>(SAMPLE_RATE) / FFT_SIZE;
+      Serial.printf("%.1f Hz (bin %u): %.2f; ", frequency, bin, phaseAngles[bin]);
+    }
+
+    Serial.print("\nSpectrum band magnitudes:");
+    for (uint16_t band = 0; band < spectrumBinCount && band < 15; ++band) {
+      Serial.printf("%.0f-%.0f Hz: %.2f; ",
+                    getSpectrumBinLowHz(band), getSpectrumBinHighHz(band),
+                    energies[band]);
+    }
+
+    Serial.print("\nReal vals:");
+    for (uint16_t bin = 1; bin < 16; ++bin) {
+      Serial.printf("%.1f Hz: %.2f; ",
+                    bin * static_cast<float>(SAMPLE_RATE) / FFT_SIZE,
+                    fftInOut[bin * 2]);
+    }
+
+    Serial.println();
+    Serial.println();
+  }
+
+
+  notPrintedFor++;
+  if(notPrintedFor > 20 && debug_dsp){
+  Serial.printf("DSP took: %f us / %i ticks\n", (end_dsp - start_dsp) /240.0, (end_dsp - start_dsp) );
+  //using FFT4R @ 256 DSP took: 113.325000 us / 27198 ticks
+  //using FFT4R @ 4096 DSP took: 2036.950000 us / 488868 ticks
+
+  //using FFT2R @ 256 DSP DSP took: 138.216667 us / 33172 ticks
+  //using FFT2R @ 512 DSP took: 293.220833 us / 70373 ticks
+  //using FFT2R @ 1024 DSP took: 616.895833 us / 148055 ticks
+  //using FFT2R @ 2048 DSP took: 1314.250000 us / 315420 ticks
+  //using FFT2R @ 4096 DSP took: 2775.645833 us / 666155 ticks
+
+  notPrintedFor = 0;
+  }
+}
