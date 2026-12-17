@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <algorithm>
 #include <cmath>
+#include "freertos/FreeRTOS.h"
 #include <NeoPixelBus.h>
 #include <GaussianFilter1D.h>
 #include "AudioDSP.h"
@@ -34,6 +35,10 @@ static double inputScalar = 0.6;
 static float inputScalarHysteresis = 0.4f;
 static float inputScalarMin = 0.5f;
 static float inputScalarMax = 8.0f;
+static constexpr float MIN_ANIMATION_SPEED = 0.1f;
+static constexpr float MAX_ANIMATION_SPEED = 2.0f;
+static float animationSpeed = 1.0f;
+static portMUX_TYPE animationSpeedMux = portMUX_INITIALIZER_UNLOCKED;
 static int outputMode = SYMMETRIC_CASCADING;
 
 struct RGBColour {
@@ -64,7 +69,29 @@ void clearAnimation() {
   strip.Show();
 }
 
+float getAnimationSpeed() {
+  portENTER_CRITICAL(&animationSpeedMux);
+  const float speed = animationSpeed;
+  portEXIT_CRITICAL(&animationSpeedMux);
+  return speed;
+}
+
+bool setAnimationSpeed(float speed) {
+  if (!std::isfinite(speed) || speed < MIN_ANIMATION_SPEED ||
+      speed > MAX_ANIMATION_SPEED) {
+    return false;
+  }
+
+  portENTER_CRITICAL(&animationSpeedMux);
+  animationSpeed = speed;
+  portEXIT_CRITICAL(&animationSpeedMux);
+  return true;
+}
+
 void displayAnimation() {
+  static float speedAccumulator = 0.0f;
+  static RGBColour strongestFrame = {0, 0, 0};
+  static float strongestFrameScore = -1.0f;
 
   double rMax = -100.0;
   int rMaxIndex = -1;
@@ -153,6 +180,28 @@ void displayAnimation() {
   uint8_t gNew = static_cast<uint8_t>((powf(gMax, 2.3)/100) * inputScalar);
   uint8_t bNew = static_cast<uint8_t>((powf(bMax, 2.3)/100) * inputScalar);
 
+  // Keep the strongest coherent frame across skipped updates; don't add colors over time.
+  const float frameScore = static_cast<float>(rNew) + gNew + bNew;
+  if (frameScore > strongestFrameScore) {
+    strongestFrame = {rNew, gNew, bNew};
+    strongestFrameScore = frameScore;
+  }
+
+  speedAccumulator += getAnimationSpeed();
+  //add a small epsilon to avoid floating point precision issues when casting to int
+  const int animationSteps = static_cast<int>(speedAccumulator + 1e-6f);
+  //remove the integer part from the accumulator, leaving only the fractional part for the next update
+  //fmaxf is used to avoid negative values due to floating point precision issues
+  speedAccumulator = fmaxf(0.0f, speedAccumulator - animationSteps);
+  if (animationSteps == 0) {
+    return;
+  }
+
+  rNew = strongestFrame.r;
+  gNew = strongestFrame.g;
+  bNew = strongestFrame.b;
+  strongestFrameScore = -1.0f;
+
 /*  if(rNew + bNew + gNew > 180 * 3){
     rNew/= 10;
     gNew/= 10;
@@ -196,31 +245,32 @@ void displayAnimation() {
   }
   //make copy of pixel array (needed for filtering only)
   std::copy(pixelArray, pixelArray + NUMPIXELS, pixelArrayOld);
-  switch (outputMode) {
+  for (int step = 0; step < animationSteps; ++step) {
+    switch (outputMode) {
+      case LINE_CASCADING:
+        //cascade
+        for (int i = NUMPIXELS - 1; i > 0; i--) {
+          pixelArray[i] = pixelArray[i - 1];
+        }
+        //set 0th pixel
+        pixelArray[0] = { rNew, gNew, bNew };
+        break;
 
-    case LINE_CASCADING:
-      //cascade
-      for (int i = NUMPIXELS; i > 0; i--) {
-        pixelArray[i] = pixelArray[i - 1];
+      case SYMMETRIC_CASCADING:
+      {
+        int centerPixel = NUMPIXELS / 2 + 1;
+        //center to left cascading
+        for (int i = NUMPIXELS - 1; i > centerPixel; i--) {
+          pixelArray[i] = pixelArray[i - 1];
+        }
+        //right to center cascading
+        for (int i = 0; i < centerPixel; i++) {
+          pixelArray[i] = pixelArray[i + 1];
+        }
+        //set center pixel
+        pixelArray[centerPixel] = { rNew, gNew, bNew };
+        break;
       }
-      //set 0th pixel
-      pixelArray[0] = { rNew, gNew, bNew };
-      break;
-
-    case SYMMETRIC_CASCADING:
-    {
-      int centerPixel = NUMPIXELS / 2 + 1;
-      //center to left cascading
-      for (int i = NUMPIXELS; i > centerPixel; i--) {
-        pixelArray[i] = pixelArray[i - 1];
-      }
-      //right to center cascading
-      for (int i = 0; i < centerPixel; i++) {
-        pixelArray[i] = pixelArray[i + 1];
-      }
-      //set center pixel
-      pixelArray[centerPixel] = { rNew, gNew, bNew };
-      break;
     }
   }
   //apply filter and apply array to pixels

@@ -42,6 +42,18 @@ src="/chart.js@4.5.0">
       color: #53616d;
       font: 14px Arial, sans-serif;
     }
+    .speed-control {
+      display: grid;
+      grid-template-columns: auto minmax(140px, 1fr) 52px;
+      gap: 12px;
+      align-items: center;
+      max-width: 520px;
+      margin: 12px auto 24px;
+      font: 15px Arial, sans-serif;
+    }
+    .speed-control input {
+      width: 100%;
+    }
   </style>
 </head>
 <body>
@@ -49,6 +61,12 @@ src="/chart.js@4.5.0">
   <div class="chart-wrap">
       <canvas id="myBarChart"></canvas>
   </div>
+  <label class="speed-control">
+    <span>Animation speed</span>
+    <input id="animationSpeed" type="range" min="0.1" max="2" step="0.05" value="1">
+    <output id="animationSpeedValue">1.00x</output>
+  </label>
+  <p class="curve-help">Animation speed changes LED update cadence only; audio sampling and FFT timing stay unchanged.</p>
   <h2>EQ curve (A-weighted)</h2>
   <canvas id="gainCurve" aria-label="Interactive per-band gain curve"></canvas>
   <p class="curve-help">Drag from either end to draw across all bands. Tap a point to adjust one band. Gain: 0 - 4x.</p>
@@ -59,6 +77,7 @@ src="/chart.js@4.5.0">
 
 let myBarChart;
 let bandGains = [];
+let animationSpeed = 1;
 let targetSpectrum = [];
 let displayedSpectrum = [];
 let shadowSpectrum = [];
@@ -68,9 +87,10 @@ let curvePointer = null;
 let lastFrameTime = 0;
 let chartFramePending = false;
 
-function createSpectrumChart(bands) {
+function createSpectrumChart(bands, initialAnimationSpeed) {
   const labels = bands.map(band => band.label);
   bandGains = bands.map(band => Number(band.gain));
+  animationSpeed = Math.max(0.1, Math.min(2, Number(initialAnimationSpeed) || 1));
   targetSpectrum = new Array(bands.length).fill(0);
   displayedSpectrum = new Array(bands.length).fill(0);
   shadowSpectrum = new Array(bands.length).fill(0);
@@ -102,6 +122,16 @@ function createSpectrumChart(bands) {
       }
     },
     plugins: [dimmingShadowPlugin]
+  });
+
+  const speedSlider = document.getElementById('animationSpeed');
+  const speedValue = document.getElementById('animationSpeedValue');
+  speedSlider.value = animationSpeed.toFixed(2);
+  speedValue.value = `${animationSpeed.toFixed(2)}x`;
+  speedSlider.addEventListener('input', () => {
+    animationSpeed = Number(speedSlider.value);
+    speedValue.value = `${animationSpeed.toFixed(2)}x`;
+    sendDataToESP32(`S:${animationSpeed.toFixed(2)}`);
   });
 
   curveCanvas = document.getElementById('gainCurve');
@@ -330,6 +360,7 @@ function initWebSocket() {
         console.log("Connected! Latency penalty is now 0ms.");
         bandGains.forEach((gain, index) =>
           sendDataToESP32(`G:${index}:${gain.toFixed(2)}`));
+        sendDataToESP32(`S:${animationSpeed.toFixed(2)}`);
     };
     
     websocket.onclose = function(event) {
@@ -391,8 +422,8 @@ window.addEventListener('load', async function() {
   try {
     const response = await fetch('/spectrum-config');
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const { bands } = await response.json();
-    createSpectrumChart(bands);
+    const { bands, animationSpeed: configuredSpeed } = await response.json();
+    createSpectrumChart(bands, configuredSpeed);
     initWebSocket();
   } catch (error) {
     console.error('Unable to load spectrum configuration:', error);

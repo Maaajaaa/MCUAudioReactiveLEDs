@@ -10,6 +10,7 @@
 #include <secrets.h>
 #include "esp_dsp.h"
 #include "AudioDSP.h"
+#include "Animation.h"
 
 static AsyncWebServer server(80);
 static AsyncWebSocket ws("/ws");
@@ -63,6 +64,24 @@ static void handleSpectrumGainMessage(const uint8_t *data, size_t length) {
   }
 }
 
+static void handleAnimationSpeedMessage(const uint8_t *data, size_t length) {
+  if (data == nullptr || length < 4 || length >= 32 ||
+      data[0] != 'S' || data[1] != ':') {
+    return;
+  }
+
+  char message[32];
+  memcpy(message, data, length);
+  message[length] = '\0';
+
+  char *speedEnd = nullptr;
+  const float speed = strtof(message + 2, &speedEnd);
+  if (speedEnd == message + 2 || *speedEnd != '\0' ||
+      !std::isfinite(speed) || !setAnimationSpeed(speed)) {
+    Serial.println("Rejected invalid animation speed");
+  }
+}
+
 void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
     if (type == WS_EVT_CONNECT) {
         Serial.printf("Browser connected! Client ID: %u\n", client->id());
@@ -74,7 +93,11 @@ void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventTyp
         AwsFrameInfo *info = static_cast<AwsFrameInfo *>(arg);
         if (info != nullptr && info->final && info->index == 0 &&
             info->len == len && info->opcode == WS_TEXT) {
-          handleSpectrumGainMessage(data, len);
+          if (len >= 2 && data[0] == 'G' && data[1] == ':') {
+            handleSpectrumGainMessage(data, len);
+          } else if (len >= 2 && data[0] == 'S' && data[1] == ':') {
+            handleAnimationSpeedMessage(data, len);
+          }
         }
     }
 }
@@ -141,7 +164,9 @@ void initNetworkFeaturesBlocking(){
       response->print(String(getSpectrumBandGain(i), 2));
       response->print("}");
     }
-    response->print("]}");
+    response->print("],\"animationSpeed\":");
+    response->print(String(getAnimationSpeed(), 2));
+    response->print("}");
     request->send(response);
   });
 
