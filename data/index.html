@@ -25,7 +25,7 @@ src="/chart.js@4.5.0">
   </style>
 </head>
 <body>
-  <h2>ESP Weather Station</h2>
+  <h2>ESP Music Analyser</h2>
   <div style="width: 600px; margin: auto;">
       <canvas id="myBarChart"></canvas>
   </div>
@@ -34,6 +34,21 @@ src="/chart.js@4.5.0">
 
 <script>
 
+///number of bands to show
+const numBandsToShow = 64;
+//number of fft bands
+const fftSize = 1024;
+const fftSampleRate = 50000;
+const fftSpacing = fftSampleRate/fftSize;
+let eqBands = new Array(numBandsToShow);
+for(let i = 0; i < numBandsToShow; i++){
+  if(fftSpacing*(i+1) < 1000){
+    eqBands[i] = Math.round(fftSpacing*(i+1)) + " Hz";
+  }else{
+    eqBands[i] = Math.round(fftSpacing*(i+1)/100)/10 + " kHz";
+  }
+}
+
 // Select the canvas element
 const ctx = document.getElementById('myBarChart').getContext('2d');
 
@@ -41,10 +56,10 @@ const ctx = document.getElementById('myBarChart').getContext('2d');
 const myBarChart = new Chart(ctx, {
     type: 'bar',
     data: {
-        labels: ['January', 'February', 'March', 'April', 'May'], // X-Axis
+        labels: eqBands, // X-Axis
         datasets: [{
-            label: 'Sales ($)',
-            data: [65, 59, 80, 81, 56], // Y-Axis values
+            label: 'Energies ($)',
+            data: new Array(numBandsToShow).fill(5.5), // Y-Axis values
             backgroundColor: 'rgba(75, 192, 192, 0.2)', // Bar color
             borderColor: 'rgba(75, 192, 192, 1)', // Border color
             borderWidth: 1
@@ -94,12 +109,50 @@ function initWebSocket() {
         console.log("Connection closed. Reconnecting in 2 seconds...");
         setTimeout(initWebSocket, 2000); // Auto-reconnect safety
     };
+
+    websocket.binaryType = "arraybuffer";
     
     // This triggers instantly (1-3ms) when the ESP32 calls ws.textAll()
     websocket.onmessage = function(event) {
-        let sensorValue = event.data;
-        //console.log("Real-time data:", sensorValue);
-        myBarChart.data.datasets[0].data[0] = sensorValue;
+        if (!(event.data instanceof ArrayBuffer)){
+          console.log("invaid type received", typeof(event.data))
+          return;
+        }
+
+        // 1. Read the 1-byte type header
+        const type = new Uint8Array(event.data, 0, 1)[0];
+
+        // 2. Slice off the header byte so the remaining buffer is 8-byte aligned
+        const payloadBuffer = event.data.slice(1);
+
+        // 3. Cast directly to the matching TypedArray (inherits length automatically)
+        let array;
+        switch (type) {
+            case 1: // TYPE_FLOAT32
+                array = new Float32Array(payloadBuffer);
+                break;
+            case 2: // TYPE_FLOAT64
+                array = new Float64Array(payloadBuffer);
+                break;
+            case 3: // TYPE_INT64
+                array = new BigInt64Array(payloadBuffer);
+                break;
+            case 4: // TYPE_UINT64
+                array = new BigUint64Array(payloadBuffer);
+                break;
+            default:
+                console.warn("Unknown array type:", type);
+                return;
+        }
+
+        console.log(`Received ${array.length} items:`, array);
+
+        //console.log("Got Data of type", typeof(event.data));
+        for(const [i, value] of array.entries()){
+          if(i < myBarChart.data.datasets[0].data.length){
+            myBarChart.data.datasets[0].data[i] = array[i];
+          }
+        }
         myBarChart.update();
         // Update your UI or chart here
     };

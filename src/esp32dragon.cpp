@@ -31,6 +31,7 @@
 
 /* Includes ---------------------------------------------------------------- */
 #include "freertos/FreeRTOS.h"
+#include <Arduino.h>
 #include "freertos/task.h"
 
 #include "driver/i2s.h"
@@ -48,6 +49,33 @@ AsyncWebServer server(80);
 
 // Create a WebSocket object on the "/ws" endpoint
 AsyncWebSocket ws("/ws");
+
+// Type for sending
+enum ArrayType : uint8_t {
+    TYPE_FLOAT32 = 1, // 4-byte float
+    TYPE_FLOAT64 = 2, // 8-byte double
+    TYPE_INT64   = 3, // 8-byte signed int
+    TYPE_UINT64  = 4  // 8-byte unsigned int
+};
+
+// Generic helper to send any array type
+template <typename T>
+void sendTypedArray(ArrayType type, const T* data, size_t count) {
+    size_t dataBytes = count * sizeof(T);
+    size_t totalBytes = 1 + dataBytes;
+
+    // Allocate buffer (use std::vector or a static buffer if count is bounded)
+    uint8_t* buffer = (uint8_t*)malloc(totalBytes);
+    if (!buffer) return;
+
+    buffer[0] = type;                               // 1-byte header
+    memcpy(buffer + 1, data, dataBytes);            // Copy raw array bytes
+
+    AsyncWebSocket::SendStatus status = ws.binaryAll(buffer, totalBytes);
+    free(buffer);
+}
+
+#define ENABLE_SERVER_FEATURES
 
 /// TODO: shouldn't this be inited with false?
 static bool record_status = true;
@@ -91,12 +119,12 @@ static bool record_ready = false;
 
 
 //needs to be divisable by 2 with remainder 1 for symmetric cascading
-#define NUMPIXELS 247//1e35// 23+ 17+ 13+ 20+ 23+ 17+ 19+ 3
+#define NUMPIXELS 51//247//1e35// 23+ 17+ 13+ 20+ 23+ 17+ 19+ 3
 int tentacles[] = { 23, 17, 13, 20, 23, 17, 19, 3};
 int numTentacles = 8;
 #define PIN_NEO_PIXEL 2  //pin 2 can cause issues with some voltage converter boards (esp won't go into flashing mode) (maybe a small pull down resistor would mitigate this)
-//NeoPixelBus<NeoRgbwFeature, NeoEsp32I2s0Sk6812Method> strip(NUMPIXELS, PIN_NEO_PIXEL);
-NeoPixelBus<NeoGrbFeature, NeoEsp32I2s0Ws2812xMethod> strip(NUMPIXELS, PIN_NEO_PIXEL);
+NeoPixelBus<NeoRgbwFeature, NeoEsp32I2s0Sk6812Method> strip(NUMPIXELS, PIN_NEO_PIXEL);
+//NeoPixelBus<NeoGrbFeature, NeoEsp32I2s0Ws2812xMethod> strip(NUMPIXELS, PIN_NEO_PIXEL);
 
 
 /* GRAPH PLOTTING (no Arduino IDE and cutecom support, only puttY confimred so far)--------------------------------------*/
@@ -114,7 +142,8 @@ int ceptrumToShow = 0;
 
 
 float alphaLowPass = 0.6;
-static bool debug_arduino_filtering = true;
+static bool debug_arduino_filtering = false;
+static bool debug_server_speed = false;
 
 /* Gaussian Filter ------------------------------------------------------------- */
 
@@ -173,6 +202,16 @@ void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventTyp
 
 void initNetworkFeaturesBlocking();
 void updateServerData();
+
+static bool waitUntilCaptureBufferFull(void);
+static bool startRecordingToBufferInNewThread(uint32_t n_samples);
+static int i2s_init(uint32_t sampling_rate);
+static int i2s_deinit(void);
+
+void displayAnimation();
+void runDSP();
+RGBColour lowPassFilterRGB(RGBColour rgbColourCurrent, RGBColour rgbColourLast);
+
 /**
  * @brief      Arduino setup function
  */
@@ -192,7 +231,9 @@ void setup() {
 
   stripBootAnimation();
 
-  //initNetworkFeaturesBlocking();
+  #ifdef ENABLE_SERVER_FEATURES
+  initNetworkFeaturesBlocking();
+  #endif
 
   Serial.println("Boot animation finished");
   delay(2 * 1000); 
@@ -241,8 +282,10 @@ void loop() {
   //show the output
   displayAnimation();
 
+  #ifdef ENABLE_SERVER_FEATURES
   //send data to connected clients
-  //updateServerData();
+  updateServerData();
+  #endif
 }
 
 void runDSP(){
@@ -307,7 +350,7 @@ void runDSP(){
 
 
   notPrintedFor++;
-  if(notPrintedFor > 20){
+  if(notPrintedFor > 20 && debug_dsp){
   Serial.printf("DSP took: %f us / %i ticks\n", (end_dsp - start_dsp) /240.0, (end_dsp - start_dsp) );
   //using FFT4R @ 256 DSP took: 113.325000 us / 27198 ticks
   //using FFT4R @ 4096 DSP took: 2036.950000 us / 488868 ticks
@@ -419,6 +462,7 @@ void displayAnimation() {
   }*/
 
   ///TODO: Figure out what this was intended for and if we need it maybe
+  // 17/12/2026: I think this was to make more contrast by ignoring little values
   // if (rMax < 0.4) {
   //   rNew = 0;
   // }
@@ -502,7 +546,7 @@ void displayAnimation() {
 
   for (int i = 0; i < NUMPIXELS; i++) {
 
-    strip.SetPixelColor(i,RgbColor(reds[i], greens[i],  blues[i]));
+    strip.SetPixelColor(i,RgbColor(reds[i], greens[i]*0,  blues[i]));
   }
   
   // Send the updated pixel colors to the hardware.
@@ -799,11 +843,12 @@ void initNetworkFeaturesBlocking(){
   // Connect to Wi-Fi
   WiFi.setSleep(false); //gemini said keeping power save on can introduce jitter
   WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi" + String(ssid) + "...");
   while (WiFi.status() != WL_CONNECTED) {
     delay(1000);
-    Serial.println("Connecting to WiFi..");
+  Serial.print(".");
   }
-
+  Serial.println();
   // Print ESP32 Local IP Address
   Serial.println(WiFi.localIP());
 
@@ -842,9 +887,14 @@ void updateServerData(){
         str[i] = i;
       }
       String payload = String(energies[0]);
-      ws.binaryAll(str, 166); // Sends data over the open TCP pipe
+
+      sendTypedArray(TYPE_FLOAT32, energies, 64);
+      //ws.binaryAll(str, 166); // Sends data over the open TCP pipe
+      //ws.textAll(str);
   }
   unsigned int end_ticks = dsp_get_cpu_cycle_count();
 
-  Serial.printf("Server update took: %f us / %i ticks\n", (end_ticks - start_ticks) /240.0, (end_ticks - start_ticks) );
+  if(debug_server_speed){
+    Serial.printf("Server update took: %f us / %i ticks\n", (end_ticks - start_ticks) /240.0, (end_ticks - start_ticks) );
+  }
 }
