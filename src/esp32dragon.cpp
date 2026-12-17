@@ -107,11 +107,7 @@ static signed short sampleBuffer[sample_buffer_size];
 //buffer for the microphone input, double buffered to allow for processing while recording
 enum BufferState : uint8_t { FREE, FILLING, READY, PROCESSING };
 
-typedef struct {
-  signed short *buffers[2];
-} captureBuffers_t;
-
-static captureBuffers_t captureBuf;
+static signed short *captureBuffers[2];
 
 static BufferState bufferState[2] = { FILLING, FREE };
 static int fillingBuffer = 0;
@@ -302,7 +298,7 @@ void runDSP(uint8_t bufferIndex){
   for(u16_t i = 0; i < FFT_SLICE_SIZE; i++){
     //even indices (and 0) get the value
     //multiply by 8 to scale the values up (otherwise the sound is too quiet)
-    fftInOut[i*2] = captureBuf.buffers[bufferIndex][i] * window [i] * 8.0f;
+    fftInOut[i*2] = captureBuffers[bufferIndex][i] * window [i] * 8.0f;
     //odd indices are the complex part and thus 0
     fftInOut[i*2+1] = 0;
   }
@@ -328,7 +324,7 @@ void runDSP(uint8_t bufferIndex){
 
   ///calculate phase angles and energies (needs  to happen here or before bit reveerse)
   for(u16_t i = 0; i < FFT_SLICE_SIZE; i++){
-    phaseAngles[i] = atan2f(fftInOut[i],fftInOut[i * 2]);
+    phaseAngles[i] = atan2f(fftInOut[i * 2 + 1],fftInOut[i * 2]);
     ///TODO: verif log-ging
     energies[i] = /*logf*/(sqrtf(fftInOut[i*2]*fftInOut[i*2] + fftInOut[i*2 + 1] * fftInOut[i*2 + 1]));
   }
@@ -624,7 +620,7 @@ static void audio_inference_callback(uint32_t n_bytes) {
       continue; // Don't overwrite a ready or processing frame.
     }
 
-    captureBuf.buffers[fillingBuffer][fillingLength++] = sampleBuffer[i];
+    captureBuffers[fillingBuffer][fillingLength++] = sampleBuffer[i];
 
     if (fillingLength == FFT_SLICE_SIZE) {
       portENTER_CRITICAL(&bufferMux);
@@ -668,16 +664,16 @@ static void capture_samples(void *arg) {
  * @return     { description_of_the_return_value }
  */
 static bool startRecordingToBufferInNewThread(uint32_t n_samples) {
-  captureBuf.buffers[0] = (signed short *)malloc(n_samples * sizeof(signed short));
+  captureBuffers[0] = (signed short *)malloc(n_samples * sizeof(signed short));
 
-  if (captureBuf.buffers[0] == NULL) {
+  if (captureBuffers[0] == NULL) {
     return false;
   }
 
-  captureBuf.buffers[1] = (signed short *)malloc(n_samples * sizeof(signed short));
+  captureBuffers[1] = (signed short *)malloc(n_samples * sizeof(signed short));
 
-  if (captureBuf.buffers[1] == NULL) {
-    free(captureBuf.buffers[0]);
+  if (captureBuffers[1] == NULL) {
+    free(captureBuffers[0]);
     return false;
   }
 
@@ -737,8 +733,8 @@ static bool waitUntilCaptureBufferFull(uint8_t *bufferIndex) {
  */
 static void microphone_inference_end(void) {
   i2s_deinit();
-  free(captureBuf.buffers[0]);
-  free(captureBuf.buffers[1]);
+  free(captureBuffers[0]);
+  free(captureBuffers[1]);
   //also deint fft stuff, as that's no good without data
   dsps_fft4r_deinit_fc32();
   dsps_fft2r_deinit_fc32();
