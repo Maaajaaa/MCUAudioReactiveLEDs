@@ -13,102 +13,263 @@ src="/chart.js@4.5.0">
   <style>
     body {
       min-width: 310px;
-    	max-width: 800px;
-    	height: 400px;
+      max-width: 1000px;
       margin: 0 auto;
+      padding: 0 12px 24px;
+      box-sizing: border-box;
     }
     h2 {
       font-family: Arial;
       font-size: 2.5rem;
       text-align: center;
     }
-    #bandControls {
-      max-width: 800px;
-      margin: 24px auto;
-      padding: 0 12px;
-    }
-    .band-control {
-      display: grid;
-      grid-template-columns: minmax(110px, 1fr) 3fr 48px;
-      gap: 12px;
-      align-items: center;
-      margin: 6px 0;
-      font: 14px Arial, sans-serif;
-    }
-    .band-control input {
+    .chart-wrap {
       width: 100%;
+      height: 320px;
+    }
+    #gainCurve {
+      display: block;
+      width: 100%;
+      height: 190px;
+      border: 1px solid #b8c2cc;
+      border-radius: 6px;
+      background: #101820;
+      touch-action: none;
+      cursor: crosshair;
+    }
+    .curve-help {
+      margin: 8px 0 20px;
+      color: #53616d;
+      font: 14px Arial, sans-serif;
     }
   </style>
 </head>
 <body>
   <h2>ESP Music Analyser</h2>
-  <div style="width: 600px; margin: auto;">
+  <div class="chart-wrap">
       <canvas id="myBarChart"></canvas>
   </div>
-  <h2>Band gains (A-weighted)</h2>
-  <div id="bandControls"></div>
+  <h2>EQ curve (A-weighted)</h2>
+  <canvas id="gainCurve" aria-label="Interactive per-band gain curve"></canvas>
+  <p class="curve-help">Drag from either end to draw across all bands. Tap a point to adjust one band. Gain: 0–4×.</p>
 </body>
 
 
 <script>
 
 let myBarChart;
-let bandGainControls = [];
+let bandGains = [];
+let targetSpectrum = [];
+let displayedSpectrum = [];
+let curveCanvas;
+let curveContext;
+let curvePointer = null;
+let lastFrameTime = 0;
+let chartFramePending = false;
 
 function createSpectrumChart(bands) {
   const labels = bands.map(band => band.label);
+  bandGains = bands.map(band => Number(band.gain));
+  targetSpectrum = new Array(bands.length).fill(0);
+  displayedSpectrum = new Array(bands.length).fill(0);
+
   const ctx = document.getElementById('myBarChart').getContext('2d');
   myBarChart = new Chart(ctx, {
     type: 'bar',
     data: {
-        labels: labels,
-        datasets: [{
-            label: 'Average FFT magnitude',
-            data: new Array(labels.length).fill(0),
-            backgroundColor: 'rgba(75, 192, 192, 0.2)', // Bar color
-            borderColor: 'rgba(75, 192, 192, 1)', // Border color
-            borderWidth: 1
-        }]
+      labels,
+      datasets: [{
+        label: 'Average FFT magnitude',
+        data: displayedSpectrum,
+        backgroundColor: 'rgba(75, 192, 192, 0.35)',
+        borderColor: 'rgba(75, 192, 192, 1)',
+        borderWidth: 1
+      }]
     },
     options: {
-        animation: false,
-        responsive: true,
-        scales: {
-            y: {
-                beginAtZero: true
-            }
-        }
+      animation: false,
+      responsive: true,
+      maintainAspectRatio: false,
+      scales: {
+        x: { ticks: { autoSkip: true, maxTicksLimit: 16 } },
+        y: { beginAtZero: true }
+      }
     }
   });
 
-  const controls = document.getElementById('bandControls');
-  bands.forEach((band, index) => {
-    const row = document.createElement('label');
-    row.className = 'band-control';
+  curveCanvas = document.getElementById('gainCurve');
+  curveContext = curveCanvas.getContext('2d');
+  resizeGainCurve();
+  window.addEventListener('resize', resizeGainCurve);
+  curveCanvas.addEventListener('pointerdown', beginCurvePointer);
+  curveCanvas.addEventListener('pointermove', moveCurvePointer);
+  curveCanvas.addEventListener('pointerup', endCurvePointer);
+  curveCanvas.addEventListener('pointercancel', endCurvePointer);
+  scheduleChartUpdate();
+}
 
-    const name = document.createElement('span');
-    name.textContent = band.label;
+function resizeGainCurve() {
+  if (!curveCanvas) return;
+  const ratio = window.devicePixelRatio || 1;
+  const bounds = curveCanvas.getBoundingClientRect();
+  curveCanvas.width = Math.round(bounds.width * ratio);
+  curveCanvas.height = Math.round(bounds.height * ratio);
+  curveContext.setTransform(ratio, 0, 0, ratio, 0, 0);
+  drawGainCurve();
+}
 
-    const slider = document.createElement('input');
-    slider.type = 'range';
-    slider.min = '0';
-    slider.max = '4';
-    slider.step = '0.05';
-    slider.value = String(band.gain);
-    slider.setAttribute('aria-label', `Gain for ${band.label}`);
+function curvePlotBounds() {
+  return {
+    left: 44,
+    right: curveCanvas.clientWidth - 12,
+    top: 12,
+    bottom: curveCanvas.clientHeight - 24
+  };
+}
 
-    const value = document.createElement('output');
-    value.value = Number(slider.value).toFixed(2);
+function drawGainCurve() {
+  if (!curveContext || bandGains.length === 0) return;
+  const bounds = curvePlotBounds();
+  const plotWidth = bounds.right - bounds.left;
+  const plotHeight = bounds.bottom - bounds.top;
 
-    slider.addEventListener('input', () => {
-      value.value = Number(slider.value).toFixed(2);
-      sendDataToESP32(`G:${index}:${slider.value}`);
-    });
+  curveContext.clearRect(0, 0, curveCanvas.clientWidth, curveCanvas.clientHeight);
+  curveContext.font = '12px Arial, sans-serif';
+  curveContext.textAlign = 'right';
+  curveContext.textBaseline = 'middle';
 
-    row.append(name, slider, value);
-    controls.append(row);
-    bandGainControls.push(slider);
+  for (let gain = 0; gain <= 4; gain += 1) {
+    const y = bounds.bottom - gain / 4 * plotHeight;
+    curveContext.strokeStyle = '#34434f';
+    curveContext.lineWidth = 1;
+    curveContext.beginPath();
+    curveContext.moveTo(bounds.left, y);
+    curveContext.lineTo(bounds.right, y);
+    curveContext.stroke();
+    curveContext.fillStyle = '#c3cdd5';
+    curveContext.fillText(`${gain}×`, bounds.left - 8, y);
+  }
+
+  const xFor = index => bounds.left +
+      (bandGains.length === 1 ? 0 : index / (bandGains.length - 1) * plotWidth);
+  const yFor = gain => bounds.bottom - gain / 4 * plotHeight;
+  curveContext.beginPath();
+  bandGains.forEach((gain, index) => {
+    const x = xFor(index);
+    const y = yFor(gain);
+    if (index === 0) curveContext.moveTo(x, y);
+    else curveContext.lineTo(x, y);
   });
+  curveContext.strokeStyle = '#55d6be';
+  curveContext.lineWidth = 3;
+  curveContext.lineJoin = 'round';
+  curveContext.lineCap = 'round';
+  curveContext.stroke();
+
+  bandGains.forEach((gain, index) => {
+    curveContext.beginPath();
+    curveContext.arc(xFor(index), yFor(gain), 3, 0, Math.PI * 2);
+    curveContext.fillStyle = '#e8ffff';
+    curveContext.fill();
+  });
+}
+
+function pointOnGainCurve(event) {
+  const rect = curveCanvas.getBoundingClientRect();
+  const bounds = curvePlotBounds();
+  const x = Math.max(bounds.left, Math.min(bounds.right, event.clientX - rect.left));
+  const y = Math.max(bounds.top, Math.min(bounds.bottom, event.clientY - rect.top));
+  const index = bandGains.length === 1
+      ? 0
+      : Math.round((x - bounds.left) / (bounds.right - bounds.left) * (bandGains.length - 1));
+  const gain = Math.round((bounds.bottom - y) / (bounds.bottom - bounds.top) * 80) / 20;
+  return { index, gain: Math.max(0, Math.min(4, gain)), x };
+}
+
+function setBandGain(index, gain) {
+  const boundedGain = Math.max(0, Math.min(4, Math.round(gain * 20) / 20));
+  if (Math.abs(bandGains[index] - boundedGain) < 0.001) return;
+  bandGains[index] = boundedGain;
+  sendDataToESP32(`G:${index}:${boundedGain.toFixed(2)}`);
+}
+
+function scheduleChartUpdate() {
+  if (chartFramePending) return;
+  chartFramePending = true;
+  requestAnimationFrame(timestamp => {
+    chartFramePending = false;
+    updateSpectrumChart(timestamp);
+  });
+}
+
+function beginCurvePointer(event) {
+  if (bandGains.length === 0) return;
+  event.preventDefault();
+  const point = pointOnGainCurve(event);
+  const edgeMargin = Math.max(24, curveCanvas.clientWidth * 0.06);
+  const bounds = curvePlotBounds();
+  const fromLeft = point.x <= bounds.left + edgeMargin;
+  const fromRight = point.x >= bounds.right - edgeMargin;
+  curvePointer = {
+    pointerId: event.pointerId,
+    lastIndex: fromLeft ? 0 : fromRight ? bandGains.length - 1 : point.index,
+    lastGain: point.gain,
+    fromEdge: fromLeft || fromRight,
+    moved: false
+  };
+  curveCanvas.setPointerCapture(event.pointerId);
+}
+
+function moveCurvePointer(event) {
+  if (!curvePointer || curvePointer.pointerId !== event.pointerId) return;
+  const point = pointOnGainCurve(event);
+  curvePointer.moved = true;
+
+  if (!curvePointer.fromEdge) {
+    setBandGain(curvePointer.lastIndex, point.gain);
+  } else {
+    const start = curvePointer.lastIndex;
+    const distance = point.index - start;
+    const steps = Math.abs(distance);
+    for (let step = 0; step <= steps; step += 1) {
+      const ratio = steps === 0 ? 1 : step / steps;
+      const index = start + Math.sign(distance) * step;
+      const gain = curvePointer.lastGain +
+          (point.gain - curvePointer.lastGain) * ratio;
+      setBandGain(index, gain);
+    }
+    curvePointer.lastIndex = point.index;
+    curvePointer.lastGain = point.gain;
+  }
+  drawGainCurve();
+}
+
+function endCurvePointer(event) {
+  if (!curvePointer || curvePointer.pointerId !== event.pointerId) return;
+  if (curvePointer.moved) moveCurvePointer(event);
+  const point = pointOnGainCurve(event);
+  if (!curvePointer.moved) setBandGain(point.index, point.gain);
+  curvePointer = null;
+  drawGainCurve();
+}
+
+function updateSpectrumChart(timestamp) {
+  if (!myBarChart) return;
+  const elapsed = lastFrameTime === 0 ? 0 : timestamp - lastFrameTime;
+  lastFrameTime = timestamp;
+  const release = 1 - Math.exp(-elapsed / 180);
+  let changed = false;
+
+  for (let i = 0; i < targetSpectrum.length; i += 1) {
+    const target = targetSpectrum[i];
+    const current = displayedSpectrum[i];
+    const next = target >= current ? target : current + (target - current) * release;
+    if (Math.abs(next - current) > 0.01) changed = true;
+    displayedSpectrum[i] = next;
+  }
+  myBarChart.data.datasets[0].data = displayedSpectrum;
+  myBarChart.update('none');
+  if (changed) scheduleChartUpdate();
 }
 
 // Replace with your ESP32's actual IP address
@@ -122,9 +283,8 @@ function initWebSocket() {
     
     websocket.onopen = function(event) {
         console.log("Connected! Latency penalty is now 0ms.");
-        bandGainControls.forEach((slider, index) => {
-          sendDataToESP32(`G:${index}:${slider.value}`);
-        });
+        bandGains.forEach((gain, index) =>
+          sendDataToESP32(`G:${index}:${gain.toFixed(2)}`));
     };
     
     websocket.onclose = function(event) {
@@ -171,8 +331,9 @@ function initWebSocket() {
         console.log(`Received ${array.length} items:`, array);
 
         //console.log("Got Data of type", typeof(event.data));
-        myBarChart.data.datasets[0].data = Array.from(array).slice(0, myBarChart.data.labels.length);
-        myBarChart.update();
+        targetSpectrum = Array.from(array).slice(0, myBarChart.data.labels.length);
+        if (targetSpectrum.length !== displayedSpectrum.length) return;
+        scheduleChartUpdate();
         // Update your UI or chart here
     };
 
