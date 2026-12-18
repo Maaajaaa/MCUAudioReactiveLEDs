@@ -143,19 +143,33 @@ void runDSP(uint8_t bufferIndex){
     return;
   }
 
+  static float previousFrameRms = 0.0f;
   static int notPrintedFor = 0;
   unsigned int start_dsp = dsp_get_cpu_cycle_count();
+  float framePower = 0.0f;
   //apply hamming window and copy over "old" data
   for(uint32_t i = 0; i < FFT_SLICE_SIZE; i++){
     //even indices (and 0) get the value
     //multiply by 8 to scale the values up (otherwise the sound is too quiet)
-    fftInOut[i*2] = samples[i] * window [i] * 8.0f;
+    const float sample = samples[i];
+    framePower += sample * sample;
+    fftInOut[i*2] = sample * window [i] * 8.0f;
     //odd indices are the complex part and thus 0
     fftInOut[i*2+1] = 0;
   }
 
+  const float frameRms = sqrtf(framePower / FFT_SLICE_SIZE);
+
   // The FFT input is now local, so the captured frame can be reused.
   releaseCaptureBuffer(bufferIndex);
+
+  if (previousFrameRms > 0.0f && frameRms > previousFrameRms * 4.0f) {
+    previousFrameRms = frameRms / 4.0f;
+    Serial.printf("Warning: Sudden jump in RMS detected (%.2f -> %.2f). Clamping to %.2f\n",
+                  previousFrameRms, frameRms, previousFrameRms);
+    return;
+  }
+  previousFrameRms = frameRms;
 
   esp_err_t ret;
   //run FFT
