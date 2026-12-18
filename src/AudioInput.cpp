@@ -50,6 +50,10 @@ static void audio_inference_callback(uint32_t n_bytes) {
 
     if (fillingBuffer < 0) {
       ++droppedSamples;
+      //print dropped samples every 100 samples, so we don't spam the serial output
+      if(droppedSamples % 100 == 0){
+        Serial.printf("Dropped %u samples\n", droppedSamples);
+      }
       continue; // Don't overwrite a ready or processing frame.
     }
 

@@ -13,7 +13,7 @@
 #define SYMMETRIC_CASCADING 3
 #define SINGLE_CEPTRUM 1
 #define SIGMA_FINAL_GAUSSIAN 0.2
-#define USE_GAUSSIAN_FILTERING false
+//#define USE_GAUSSIAN_FILTERING
 
 static int tentacles[] = {23, 17, 13, 20, 23, 17, 19, 3};
 static constexpr int numTentacles = 8;
@@ -268,11 +268,10 @@ void displayAnimation() {
   }
 
   //apply gaussian filter for each colour
-  #if (USE_GAUSSIAN_FILTERING) {
+  #ifdef USE_GAUSSIAN_FILTERING 
     gaussianFilter.filter(reds, NUMPIXELS);
     gaussianFilter.filter(greens, NUMPIXELS);
     gaussianFilter.filter(blues, NUMPIXELS);
-  }
   #endif
   
   for (int i = 0; i < NUMPIXELS; i++) {
