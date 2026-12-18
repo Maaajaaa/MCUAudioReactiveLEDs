@@ -26,13 +26,13 @@ static int printEvery = 30;
 static int graphMaxLength = 100;
 static int ceptrumToShow = 0;
 static float alphaLowPass = 0.6f;
-static bool debug_arduino_filtering = false;
+static bool debug_arduino_filtering = true;
 static GaussianFilter1D gaussianFilter = GaussianFilter1D(true);
 static int ravSamplesize = 60;
 static float rollingPeakAvg = 128.0f;
 static float minimumAverage = 50.0f;
 static float maximumAverage = 150.0f;
-static double inputScalar = 0.6;
+static double inputScalar = 1.0;//0.6;
 static float inputScalarHysteresis = 0.4f;
 static float inputScalarMin = 0.5f;
 static float inputScalarMax = 8.0f;
@@ -103,7 +103,7 @@ void displayAnimation() {
 
   double maxOf4s[numTentacles] = {-100.0};
   const uint16_t spectrumBinCount = getSpectrumBinCount();
-  const uint16_t firstThird = spectrumBinCount / 3;
+  const uint16_t firstThird = 2;//spectrumBinCount / 3;
   const uint16_t secondThird = 2 * spectrumBinCount / 3;
 
 
@@ -172,10 +172,10 @@ void displayAnimation() {
     nonPrintCycles++;
   }
 
-  //calculate new 8-bit rbg values, assuming mfcc output is normed to 0..1
-  uint8_t rNew = static_cast<uint8_t>((powf(rMax,2.3)/100) * inputScalar);
-  uint8_t gNew = static_cast<uint8_t>((powf(gMax, 2.3)/100) * inputScalar);
-  uint8_t bNew = static_cast<uint8_t>((powf(bMax, 2.3)/100) * inputScalar);
+  //calculate new 8-bit rbg values, scale them to 0-255 range, and apply inputScalar to adjust brightness based on rolling average of peak values
+  uint8_t rNew = static_cast<uint8_t>(fminf(1.0f,rMax/2048.0f)* 255 * inputScalar);
+  uint8_t gNew = static_cast<uint8_t>(fminf(1.0f,gMax/2048.0f) * 255 * inputScalar);
+  uint8_t bNew = static_cast<uint8_t>(fminf(1.0f,bMax/2048.0f) * 255 * inputScalar);
 
   // Keep the strongest coherent frame across skipped updates; don't add colors over time.
   const float frameScore = static_cast<float>(rNew) + gNew + bNew;
@@ -209,11 +209,11 @@ void displayAnimation() {
     Serial.println(bNew);
 
     Serial.print("max rgb: ");
-    Serial.print(log(rMax));
+    Serial.print(rMax);
     Serial.print(" ");
-    Serial.print(log(gMax));
+    Serial.print((gMax));
     Serial.print(" ");
-    Serial.println(log(bMax));
+    Serial.println((bMax));
 
     Serial.print("max rgb index: ");
     Serial.print(rMaxIndex);
