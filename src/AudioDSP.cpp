@@ -25,6 +25,9 @@ static portMUX_TYPE spectrumGainMux = portMUX_INITIALIZER_UNLOCKED;
 
 static constexpr float MIN_SPECTRUM_GAIN = 0.0f;
 static constexpr float MAX_SPECTRUM_GAIN = 4.0f;
+static constexpr float SPECTRUM_REFERENCE_MAGNITUDE = 4096.0f;
+static constexpr float SPECTRUM_MIN_MAGNITUDE =
+    SPECTRUM_REFERENCE_MAGNITUDE * 0.0001f;
 
 static float aWeightingGain(float frequencyHz) {
   const float frequencySquared = frequencyHz * frequencyHz;
@@ -200,8 +203,13 @@ void runDSP(uint8_t bufferIndex){
       const float magnitude = sqrtf(real * real + imaginary * imaginary);
       magnitudeSum += magnitude * aWeighting[bin];
     }
-    energies[band] = magnitudeSum / (endBin - firstBin) *
-                     getSpectrumBandGain(band);
+    const float bandMagnitude = magnitudeSum / (endBin - firstBin);
+    const float magnitudeDb =
+        20.0f * log10f(fmaxf(bandMagnitude, SPECTRUM_MIN_MAGNITUDE) /
+                       SPECTRUM_REFERENCE_MAGNITUDE);
+    // Store the magnitude in dB, clamped to the defined range.
+    // invert the sign so that higher magnitudes correspond to higher values (0 dB = 0.0f, -80 dB = 1.0f)
+    energies[band] = magnitudeDb * -1.0f * getSpectrumBandGain(band);
   }
 
   //Convert one complex vector with length N/2 to one real spectrum vector with length N/2
@@ -222,7 +230,7 @@ void runDSP(uint8_t bufferIndex){
 
     Serial.print("\nSpectrum band magnitudes:");
     for (uint16_t band = 0; band < spectrumBinCount && band < 15; ++band) {
-      Serial.printf("%.0f-%.0f Hz: %.2f; ",
+      Serial.printf("%.0f-%.0f Hz: %.2f dB; ",
                     getSpectrumBinLowHz(band), getSpectrumBinHighHz(band),
                     energies[band]);
     }

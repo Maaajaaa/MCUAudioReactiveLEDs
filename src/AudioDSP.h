@@ -5,6 +5,8 @@
 #include "AppConfig.h"
 
 constexpr uint16_t MAX_SPECTRUM_BINS = FFT_SIZE / 2 - 1;
+constexpr float SPECTRUM_MIN_DB = 0.0f;
+constexpr float SPECTRUM_MAX_DB = 80.0f;
 
 extern float phaseAngles[FFT_SIZE / 2];
 extern float energies[MAX_SPECTRUM_BINS];

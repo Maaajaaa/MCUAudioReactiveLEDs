@@ -36,6 +36,8 @@ static double inputScalar = 1.0;//0.6;
 static float inputScalarHysteresis = 0.4f;
 static float inputScalarMin = 0.5f;
 static float inputScalarMax = 8.0f;
+//for now manually set base level to 20 dB, but could be calculated from lowest bands
+static float baseLevel = 20.0f;
 static constexpr float MIN_ANIMATION_SPEED = 0.1f;
 static constexpr float MAX_ANIMATION_SPEED = 2.0f;
 static float animationSpeed = 1.0f;
@@ -122,10 +124,12 @@ void displayAnimation() {
   if(debug_filterbank_outputs) Serial.print("\n\nSpectrum bands: ");
 
   for (uint16_t i = 0; i < spectrumBinCount; i++) {
-    float visualsVal = energies[i];
+    const float magnitudeDb = energies[i];
+    const float visualsVal = fmaxf(0.0f, (magnitudeDb -baseLevel) /
+                              (SPECTRUM_MAX_DB - SPECTRUM_MIN_DB));
     if (debug_filterbank_outputs) {
-      Serial.printf("%.0f-%.0f Hz: %5.2f; ",
-                    getSpectrumBinLowHz(i), getSpectrumBinHighHz(i), visualsVal);
+      Serial.printf("%.0f-%.0f Hz: %5.2f dB; ",
+                    getSpectrumBinLowHz(i), getSpectrumBinHighHz(i), magnitudeDb);
     }
     if(visualsVal > maxOf4s[i%8]){
       maxOf4s[i%8] = visualsVal;
@@ -172,10 +176,10 @@ void displayAnimation() {
     nonPrintCycles++;
   }
 
-  //calculate new 8-bit rbg values, scale them to 0-255 range, and apply inputScalar to adjust brightness based on rolling average of peak values
-  uint8_t rNew = static_cast<uint8_t>(fminf(1.0f,rMax/2048.0f)* 255 * inputScalar);
-  uint8_t gNew = static_cast<uint8_t>(fminf(1.0f,gMax/2048.0f) * 255 * inputScalar);
-  uint8_t bNew = static_cast<uint8_t>(fminf(1.0f,bMax/2048.0f) * 255 * inputScalar);
+  // Apply the brightness scalar after converting normalized dB levels to 8-bit channels.
+  uint8_t rNew = static_cast<uint8_t>(fminf(255.0f, rMax * 255.0f * inputScalar));
+  uint8_t gNew = static_cast<uint8_t>(fminf(255.0f, gMax * 255.0f * inputScalar));
+  uint8_t bNew = static_cast<uint8_t>(fminf(255.0f, bMax * 255.0f * inputScalar));
 
   // Keep the strongest coherent frame across skipped updates; don't add colors over time.
   const float frameScore = static_cast<float>(rNew) + gNew + bNew;
@@ -209,11 +213,11 @@ void displayAnimation() {
     Serial.println(bNew);
 
     Serial.print("max rgb: ");
-    Serial.print(rMax);
+    Serial.print(rMax );
     Serial.print(" ");
-    Serial.print((gMax));
+    Serial.print(gMax);
     Serial.print(" ");
-    Serial.println((bMax));
+    Serial.println(bMax);
 
     Serial.print("max rgb index: ");
     Serial.print(rMaxIndex);
