@@ -101,7 +101,7 @@ function createSpectrumChart(bands, initialAnimationSpeed) {
     data: {
       labels,
       datasets: [{
-        label: 'Average FFT magnitude',
+        label: 'Peak above spectral baseline (dB)',
         data: displayedSpectrum,
         backgroundColor: 'rgba(75, 192, 192, 0.35)',
         borderColor: 'rgba(75, 192, 192, 1)',
@@ -116,8 +116,8 @@ function createSpectrumChart(bands, initialAnimationSpeed) {
         x: { ticks: { autoSkip: true, maxTicksLimit: 16 } },
         y: {
           min: 0,
-          max: 4096,
-          beginAtZero: true
+          max: 80,
+          beginAtZero: false
         }
       }
     },

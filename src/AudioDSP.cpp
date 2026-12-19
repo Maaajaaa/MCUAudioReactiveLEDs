@@ -1,6 +1,8 @@
 #include "AudioDSP.h"
+#include "Utils.h"
 
 #include <Arduino.h>
+#include <algorithm>
 #include <cmath>
 #include "esp_dsp.h"
 #include "AudioInput.h"
@@ -21,13 +23,18 @@ static constexpr uint16_t spectrumBinCount =
 static uint16_t spectrumStartBin[spectrumBinCount];
 static uint16_t spectrumEndBin[spectrumBinCount];
 static float spectrumBandGains[spectrumBinCount];
+static float bandMagnitudesDb[spectrumBinCount];
+static float sortedBandMagnitudesDb[spectrumBinCount];
 static portMUX_TYPE spectrumGainMux = portMUX_INITIALIZER_UNLOCKED;
 
 static constexpr float MIN_SPECTRUM_GAIN = 0.0f;
 static constexpr float MAX_SPECTRUM_GAIN = 4.0f;
 static constexpr float SPECTRUM_REFERENCE_MAGNITUDE = 4096.0f;
+static constexpr float SPECTRUM_FLOOR_DB = -80.0f;
 static constexpr float SPECTRUM_MIN_MAGNITUDE =
     SPECTRUM_REFERENCE_MAGNITUDE * 0.0001f;
+static constexpr float SPECTRUM_PEAK_GATE_DB = 6.0f;
+static constexpr uint16_t BASELINE_BAND_COUNT = (spectrumBinCount + 3) / 4;
 
 static float aWeightingGain(float frequencyHz) {
   const float frequencySquared = frequencyHz * frequencyHz;
@@ -203,13 +210,30 @@ void runDSP(uint8_t bufferIndex){
       const float magnitude = sqrtf(real * real + imaginary * imaginary);
       magnitudeSum += magnitude * aWeighting[bin];
     }
-    const float bandMagnitude = magnitudeSum / (endBin - firstBin);
+    const float bandMagnitude =
+        magnitudeSum / (endBin - firstBin) * getSpectrumBandGain(band);
     const float magnitudeDb =
         20.0f * log10f(fmaxf(bandMagnitude, SPECTRUM_MIN_MAGNITUDE) /
                        SPECTRUM_REFERENCE_MAGNITUDE);
-    // Store the magnitude in dB, clamped to the defined range.
-    // invert the sign so that higher magnitudes correspond to higher values (0 dB = 0.0f, -80 dB = 1.0f)
-    energies[band] = magnitudeDb * -1.0f * getSpectrumBandGain(band);
+    bandMagnitudesDb[band] = fmaxf(SPECTRUM_FLOOR_DB, magnitudeDb);
+    sortedBandMagnitudesDb[band] = bandMagnitudesDb[band];
+  }
+
+  // The lower quartile provides a robust per-frame estimate of the spectrum floor.
+  std::sort(sortedBandMagnitudesDb,
+            sortedBandMagnitudesDb + spectrumBinCount);
+  float baselineDb = 0.0f;
+  for (uint16_t band = 0; band < BASELINE_BAND_COUNT; ++band) {
+    baselineDb += sortedBandMagnitudesDb[band];
+  }
+  baselineDb /= BASELINE_BAND_COUNT;
+
+  for (uint16_t band = 0; band < spectrumBinCount; ++band) {
+    const float peakDb = bandMagnitudesDb[band] - baselineDb -
+                         SPECTRUM_PEAK_GATE_DB;
+    // Apply gain and clamp to the range [0, SPECTRUM_MAX_DB].
+    // adjust the gain to control the visual representation of the spectrum.
+    energies[band] = fclampf(SPECTRUM_MAX_DB, 0.0f, peakDb) * getSpectrumBandGain(band);
   }
 
   //Convert one complex vector with length N/2 to one real spectrum vector with length N/2
@@ -228,7 +252,7 @@ void runDSP(uint8_t bufferIndex){
       Serial.printf("%.1f Hz (bin %u): %.2f; ", frequency, bin, phaseAngles[bin]);
     }
 
-    Serial.print("\nSpectrum band magnitudes:");
+    Serial.print("\nSpectrum peaks above baseline:");
     for (uint16_t band = 0; band < spectrumBinCount && band < 15; ++band) {
       Serial.printf("%.0f-%.0f Hz: %.2f dB; ",
                     getSpectrumBinLowHz(band), getSpectrumBinHighHz(band),
