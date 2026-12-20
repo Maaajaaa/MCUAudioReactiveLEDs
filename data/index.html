@@ -54,6 +54,25 @@ src="/chart.js@4.5.0">
     .speed-control input {
       width: 100%;
     }
+    .graph-controls {
+      display: flex;
+      justify-content: center;
+      gap: 12px;
+      margin: 0 auto 24px;
+    }
+    .graph-controls button {
+      padding: 10px 18px;
+      border: 1px solid #53616d;
+      border-radius: 6px;
+      background: #f2f4f5;
+      color: #202a31;
+      font: 15px Arial, sans-serif;
+      cursor: pointer;
+    }
+    .graph-controls button[aria-pressed="true"] {
+      background: #55d6be;
+      border-color: #278c7b;
+    }
   </style>
 </head>
 <body>
@@ -67,6 +86,10 @@ src="/chart.js@4.5.0">
     <output id="animationSpeedValue">1.00x</output>
   </label>
   <p class="curve-help">Animation speed changes LED update cadence only; audio sampling and FFT timing stay unchanged.</p>
+  <div class="graph-controls">
+    <button id="sendNoise" type="button" aria-pressed="false">Send noise: Off</button>
+    <button id="pauseGraph" type="button" aria-pressed="false">Pause graph</button>
+  </div>
   <h2>EQ curve (A-weighted)</h2>
   <canvas id="gainCurve" aria-label="Interactive per-band gain curve"></canvas>
   <p class="curve-help">Drag from either end to draw across all bands. Tap a point to adjust one band. Gain: 0 - 4x.</p>
@@ -78,9 +101,13 @@ src="/chart.js@4.5.0">
 let myBarChart;
 let bandGains = [];
 let animationSpeed = 1;
+let sendNoise = false;
+let graphPaused = false;
 let targetSpectrum = [];
 let displayedSpectrum = [];
 let shadowSpectrum = [];
+let targetNoiseSpectrum = [];
+let displayedNoiseSpectrum = [];
 let curveCanvas;
 let curveContext;
 let curvePointer = null;
@@ -94,6 +121,8 @@ function createSpectrumChart(bands, initialAnimationSpeed) {
   targetSpectrum = new Array(bands.length).fill(0);
   displayedSpectrum = new Array(bands.length).fill(0);
   shadowSpectrum = new Array(bands.length).fill(0);
+  targetNoiseSpectrum = new Array(bands.length).fill(null);
+  displayedNoiseSpectrum = new Array(bands.length).fill(null);
 
   const ctx = document.getElementById('myBarChart').getContext('2d');
   myBarChart = new Chart(ctx, {
@@ -106,6 +135,16 @@ function createSpectrumChart(bands, initialAnimationSpeed) {
         backgroundColor: 'rgba(75, 192, 192, 0.35)',
         borderColor: 'rgba(75, 192, 192, 1)',
         borderWidth: 1
+      }, {
+        type: 'line',
+        label: 'Noise floor (dB)',
+        data: displayedNoiseSpectrum,
+        backgroundColor: 'rgba(232, 120, 80, 0.2)',
+        borderColor: 'rgba(232, 120, 80, 1)',
+        borderWidth: 2,
+        pointRadius: 0,
+        tension: 0.2,
+        spanGaps: false
       }]
     },
     options: {
@@ -115,9 +154,13 @@ function createSpectrumChart(bands, initialAnimationSpeed) {
       scales: {
         x: { ticks: { autoSkip: true, maxTicksLimit: 16 } },
         y: {
-          min: 0,
+          min: -80,
           max: 80,
-          beginAtZero: false
+          beginAtZero: true,
+          grid: {
+            color: context => context.tick.value === 0 ? '#53616d' : '#dfe3e6',
+            lineWidth: context => context.tick.value === 0 ? 2 : 1
+          }
         }
       }
     },
@@ -132,6 +175,24 @@ function createSpectrumChart(bands, initialAnimationSpeed) {
     animationSpeed = Number(speedSlider.value);
     speedValue.value = `${animationSpeed.toFixed(2)}x`;
     sendDataToESP32(`S:${animationSpeed.toFixed(2)}`);
+  });
+
+  const sendNoiseButton = document.getElementById('sendNoise');
+  sendNoiseButton.addEventListener('click', () => {
+    sendNoise = !sendNoise;
+    sendNoiseButton.setAttribute('aria-pressed', String(sendNoise));
+    sendNoiseButton.textContent = `Send noise: ${sendNoise ? 'On' : 'Off'}`;
+    sendDataToESP32(`N:${sendNoise ? 1 : 0}`);
+    if (!sendNoise && !graphPaused) {
+      clearNoiseSpectrum();
+    }
+  });
+
+  const pauseGraphButton = document.getElementById('pauseGraph');
+  pauseGraphButton.addEventListener('click', () => {
+    graphPaused = !graphPaused;
+    pauseGraphButton.setAttribute('aria-pressed', String(graphPaused));
+    pauseGraphButton.textContent = graphPaused ? 'Resume graph' : 'Pause graph';
   });
 
   curveCanvas = document.getElementById('gainCurve');
@@ -258,12 +319,19 @@ function setBandGain(index, gain) {
 }
 
 function scheduleChartUpdate() {
-  if (chartFramePending) return;
+  if (graphPaused || chartFramePending) return;
   chartFramePending = true;
   requestAnimationFrame(timestamp => {
     chartFramePending = false;
     updateSpectrumChart(timestamp);
   });
+}
+
+function clearNoiseSpectrum() {
+  targetNoiseSpectrum.fill(null);
+  displayedNoiseSpectrum.fill(null);
+  myBarChart.data.datasets[1].data = displayedNoiseSpectrum;
+  myBarChart.update('none');
 }
 
 function beginCurvePointer(event) {
@@ -318,7 +386,7 @@ function endCurvePointer(event) {
 }
 
 function updateSpectrumChart(timestamp) {
-  if (!myBarChart) return;
+  if (!myBarChart || graphPaused) return;
   const elapsed = lastFrameTime === 0 ? 0 : timestamp - lastFrameTime;
   lastFrameTime = timestamp;
   const release = 1 - Math.exp(-elapsed / 180);
@@ -341,8 +409,24 @@ function updateSpectrumChart(timestamp) {
       changed = true;
     }
     shadowSpectrum[i] = nextShadow;
+
+    const noiseTarget = targetNoiseSpectrum[i];
+    const currentNoise = displayedNoiseSpectrum[i];
+    if (noiseTarget === null) {
+      if (currentNoise !== null) changed = true;
+      displayedNoiseSpectrum[i] = null;
+    } else {
+      const nextNoise = currentNoise === null
+          ? noiseTarget
+          : currentNoise + (noiseTarget - currentNoise) * release;
+      if (currentNoise === null || Math.abs(nextNoise - currentNoise) > 0.01) {
+        changed = true;
+      }
+      displayedNoiseSpectrum[i] = nextNoise;
+    }
   }
   myBarChart.data.datasets[0].data = displayedSpectrum;
+  myBarChart.data.datasets[1].data = displayedNoiseSpectrum;
   myBarChart.update('none');
   if (changed) scheduleChartUpdate();
 }
@@ -361,6 +445,7 @@ function initWebSocket() {
         bandGains.forEach((gain, index) =>
           sendDataToESP32(`G:${index}:${gain.toFixed(2)}`));
         sendDataToESP32(`S:${animationSpeed.toFixed(2)}`);
+        sendDataToESP32(`N:${sendNoise ? 1 : 0}`);
     };
     
     websocket.onclose = function(event) {
@@ -372,7 +457,7 @@ function initWebSocket() {
     
     // This triggers instantly (1-3ms) when the ESP32 calls ws.textAll()
     websocket.onmessage = function(event) {
-        if (!myBarChart) return;
+        if (!myBarChart || graphPaused) return;
         if (!(event.data instanceof ArrayBuffer)){
           console.log("invaid type received", typeof(event.data))
           return;
@@ -407,8 +492,17 @@ function initWebSocket() {
         console.log(`Received ${array.length} items:`, array);
 
         //console.log("Got Data of type", typeof(event.data));
-        targetSpectrum = Array.from(array).slice(0, myBarChart.data.labels.length);
-        if (targetSpectrum.length !== displayedSpectrum.length) return;
+        const bandCount = myBarChart.data.labels.length;
+        if (array.length !== bandCount && array.length !== bandCount * 2) {
+          console.warn("Unexpected spectrum payload length:", array.length);
+          return;
+        }
+        targetSpectrum = Array.from(array).slice(0, bandCount);
+        if (sendNoise && array.length === bandCount * 2) {
+          targetNoiseSpectrum = Array.from(array.slice(bandCount), value => -value);
+        } else {
+          targetNoiseSpectrum.fill(null);
+        }
         scheduleChartUpdate();
         // Update your UI or chart here
     };

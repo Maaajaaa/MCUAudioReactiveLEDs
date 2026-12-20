@@ -4,6 +4,7 @@
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 #include <LittleFS.h>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,7 @@
 static AsyncWebServer server(80);
 static AsyncWebSocket ws("/ws");
 static bool debug_server_speed = false;
+static std::atomic<bool> sendNoise{false};
 
 enum ArrayType : uint8_t {
   TYPE_FLOAT32 = 1,
@@ -82,6 +84,16 @@ static void handleAnimationSpeedMessage(const uint8_t *data, size_t length) {
   }
 }
 
+static void handleSendNoiseMessage(const uint8_t *data, size_t length) {
+  if (data == nullptr || length != 3 || data[0] != 'N' || data[1] != ':' ||
+      (data[2] != '0' && data[2] != '1')) {
+    Serial.println("Rejected invalid send-noise message");
+    return;
+  }
+
+  sendNoise.store(data[2] == '1');
+}
+
 void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
     if (type == WS_EVT_CONNECT) {
         Serial.printf("Browser connected! Client ID: %u\n", client->id());
@@ -97,6 +109,8 @@ void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventTyp
             handleSpectrumGainMessage(data, len);
           } else if (len >= 2 && data[0] == 'S' && data[1] == ':') {
             handleAnimationSpeedMessage(data, len);
+          } else if (len >= 2 && data[0] == 'N' && data[1] == ':') {
+            handleSendNoiseMessage(data, len);
           }
         }
     }
@@ -179,18 +193,21 @@ void updateServerData(){
   unsigned int start_ticks = dsp_get_cpu_cycle_count();
   //Only send if someone is actually connected
   if (ws.count() > 0) {
-      //Append the spectral baseline so the browser can plot it as a horizontal line.
+      //Append the noise floor when requested.
       const uint16_t spectrumBinCount = getSpectrumBinCount();
-      //calculate packet size
-      uint16_t packetSize = (spectrumBinCount) * sizeof(float); // 2 for the baseline value and the energies
-      float *packet = static_cast<float *>(malloc(packetSize)); // +1 for the baseline value
+      const bool includeNoise = sendNoise.load();
+      const uint16_t packetValueCount =
+          spectrumBinCount * (includeNoise ? 2 : 1);
+      const size_t packetSize = packetValueCount * sizeof(float);
+      float *packet = static_cast<float *>(malloc(packetSize));
       if (packet != nullptr) {
         memcpy(packet, energies, spectrumBinCount * sizeof(float));
-        //send noise floor next
-        for (uint16_t i = 0; i < spectrumBinCount; ++i) {
-          ;//packet[i] = -1 * getNoiseFloorDb(i);
+        if (includeNoise) {
+          for (uint16_t i = 0; i < spectrumBinCount; ++i) {
+            packet[spectrumBinCount + i] = -getNoiseFloorDb(i);
+          }
         }
-        sendTypedArray(TYPE_FLOAT32, packet, spectrumBinCount + 1);
+        sendTypedArray(TYPE_FLOAT32, packet, packetValueCount);
         free(packet);
       }
   }
