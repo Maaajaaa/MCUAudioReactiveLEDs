@@ -137,7 +137,7 @@ function createSpectrumChart(bands, initialAnimationSpeed) {
         borderWidth: 1
       }, {
         type: 'line',
-        label: 'Noise floor (dB)',
+        label: 'Noise floor (dB), already subtracted from spectrum',
         data: displayedNoiseSpectrum,
         backgroundColor: 'rgba(232, 120, 80, 0.2)',
         borderColor: 'rgba(232, 120, 80, 1)',
@@ -154,9 +154,9 @@ function createSpectrumChart(bands, initialAnimationSpeed) {
       scales: {
         x: { ticks: { autoSkip: true, maxTicksLimit: 16 } },
         y: {
-          min: -80,
+          min: 0,
           max: 80,
-          beginAtZero: true,
+          beginAtZero: false,
           grid: {
             color: context => context.tick.value === 0 ? '#53616d' : '#dfe3e6',
             lineWidth: context => context.tick.value === 0 ? 2 : 1
@@ -427,8 +427,25 @@ function updateSpectrumChart(timestamp) {
   }
   myBarChart.data.datasets[0].data = displayedSpectrum;
   myBarChart.data.datasets[1].data = displayedNoiseSpectrum;
+  //scale graph
+  const values = [
+    ...myBarChart.data.datasets[0].data,
+    ...myBarChart.data.datasets[1].data.filter(v => v !== null)
+  ];
+  const maxAllVals = Math.max(0, ...values);
+  updateYAxisMax(maxAllVals);
   myBarChart.update('none');
   if (changed) scheduleChartUpdate();
+}
+
+function updateYAxisMax(maxVal) {
+  if(maxVal > myBarChart.options.scales.y.max) {
+    // scale by 10% plus have some headroom in th chart
+    myBarChart.options.scales.y.max = maxVal * 1.1;
+  }else{ if(maxVal < myBarChart.options.scales.y.max*0.8) {
+    // scale down by 10% if the max is below 80% of the current max
+    myBarChart.options.scales.y.max = maxVal * 1.1;      
+  }}
 }
 
 // Replace with your ESP32's actual IP address
@@ -497,7 +514,9 @@ function initWebSocket() {
           console.warn("Unexpected spectrum payload length:", array.length);
           return;
         }
+
         targetSpectrum = Array.from(array).slice(0, bandCount);
+
         if (sendNoise && array.length === bandCount * 2) {
           targetNoiseSpectrum = Array.from(array.slice(bandCount), value => -value);
         } else {

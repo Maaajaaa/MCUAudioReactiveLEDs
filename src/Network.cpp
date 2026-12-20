@@ -204,7 +204,7 @@ void updateServerData(){
         memcpy(packet, energies, spectrumBinCount * sizeof(float));
         if (includeNoise) {
           for (uint16_t i = 0; i < spectrumBinCount; ++i) {
-            packet[spectrumBinCount + i] = -getNoiseFloorDb(i);
+            packet[spectrumBinCount + i] = getNoiseFloorDb(i);
           }
         }
         sendTypedArray(TYPE_FLOAT32, packet, packetValueCount);
