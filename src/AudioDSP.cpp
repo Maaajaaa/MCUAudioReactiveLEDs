@@ -6,6 +6,7 @@
 #include <cmath>
 #include "esp_dsp.h"
 #include "AudioInput.h"
+#include "BandFloorNoiseTracker.h"
 
 static_assert(LOG_BIN_COUNT == 0 || LOG_BIN_COUNT <= MAX_SPECTRUM_BINS,
               "LOG_BIN_COUNT must be 0 or no greater than the available FFT bins");
@@ -13,28 +14,29 @@ static_assert(LOG_BIN_COUNT == 0 || LOG_BIN_COUNT <= MAX_SPECTRUM_BINS,
 static float fftInOut[FFT_SIZE * 2];
 static float window[FFT_SIZE];
 static float aWeighting[FFT_SIZE / 2];
+
+
 float phaseAngles[FFT_SIZE / 2];
 float energies[MAX_SPECTRUM_BINS];
 bool debug_dsp = false;
 bool debug_filterbank_outputs = false;
+//we need the sum of the window to normalize the output of the FFT into 0..1
+float windowSum;
 
 static constexpr uint16_t spectrumBinCount =
     LOG_BIN_COUNT == 0 ? MAX_SPECTRUM_BINS : LOG_BIN_COUNT;
 static uint16_t spectrumStartBin[spectrumBinCount];
 static uint16_t spectrumEndBin[spectrumBinCount];
 static float spectrumBandGains[spectrumBinCount];
-static float bandMagnitudesDb[spectrumBinCount];
-static float sortedBandMagnitudesDb[spectrumBinCount];
+static float bandMagnitudes[spectrumBinCount];
 static portMUX_TYPE spectrumGainMux = portMUX_INITIALIZER_UNLOCKED;
 
 static constexpr float MIN_SPECTRUM_GAIN = 0.0f;
 static constexpr float MAX_SPECTRUM_GAIN = 4.0f;
-static constexpr float SPECTRUM_REFERENCE_MAGNITUDE = 4096.0f;
 static constexpr float SPECTRUM_FLOOR_DB = -80.0f;
-static constexpr float SPECTRUM_MIN_MAGNITUDE =
-    SPECTRUM_REFERENCE_MAGNITUDE * 0.0001f;
-static constexpr float SPECTRUM_PEAK_GATE_DB = 6.0f;
-static constexpr uint16_t BASELINE_BAND_COUNT = (spectrumBinCount + 3) / 4;
+
+BandNoiseFloorTracker floorTracker(LOG_BIN_COUNT, 250, toMagnitude(SPECTRUM_FLOOR_DB));
+
 
 static float aWeightingGain(float frequencyHz) {
   const float frequencySquared = frequencyHz * frequencyHz;
@@ -79,6 +81,10 @@ float getSpectrumBandGain(uint16_t index) {
   return gain;
 }
 
+float getNoiseFloorDb(uint16_t bandIndex) {
+  return toDecibels(floorTracker.getFloor(bandIndex));
+}
+
 bool setSpectrumBandGain(uint16_t index, float gain) {
   if (index >= spectrumBinCount || !std::isfinite(gain) ||
       gain < MIN_SPECTRUM_GAIN || gain > MAX_SPECTRUM_GAIN) {
@@ -103,8 +109,16 @@ bool initializeDSP() {
     Serial.printf("Not possible to initialize FFT4R. Error = %i", ret);
     return false;
   }
-
+  //calculate the hamming window for the FFT
   dsps_wind_hann_f32(window, FFT_SIZE);
+
+  //calculate the sum of the window for normalization
+  windowSum = 0.0f;
+  for (uint16_t i = 0; i < FFT_SIZE; ++i) {
+    windowSum += window[i];
+  }
+
+  //calculate the A-weighting for each FFT bin
   for (uint16_t bin = 1; bin < FFT_SIZE / 2; ++bin) {
     const float frequency = bin * static_cast<float>(SAMPLE_RATE) / FFT_SIZE;
     aWeighting[bin] = aWeightingGain(frequency);
@@ -157,21 +171,22 @@ void runDSP(uint8_t bufferIndex){
   static int notPrintedFor = 0;
   unsigned int start_dsp = dsp_get_cpu_cycle_count();
   float framePower = 0.0f;
+
   //apply hamming window and copy over "old" data
   for(uint32_t i = 0; i < FFT_SLICE_SIZE; i++){
     //even indices (and 0) get the value
     //multiply by 8 to scale the values up (otherwise the sound is too quiet)
     const float sample = samples[i];
     framePower += sample * sample;
-    fftInOut[i*2] = sample * window [i] * 8.0f;
+    fftInOut[i*2] = sample * window [i];
     //odd indices are the complex part and thus 0
-    fftInOut[i*2+1] = 0;
+    fftInOut[i*2+1] = 0.0f;
   }
-
-  const float frameRms = sqrtf(framePower / FFT_SLICE_SIZE);
-
   // The FFT input is now local, so the captured frame can be reused.
   releaseCaptureBuffer(bufferIndex);
+
+  //calculate RMS of the frame for detecting sudden jumps in volume
+  const float frameRms = sqrtf(framePower / FFT_SLICE_SIZE);
 
   if (previousFrameRms > 0.0f && frameRms > previousFrameRms * 4.0f) {
     previousFrameRms = frameRms / 4.0f;
@@ -195,7 +210,8 @@ void runDSP(uint8_t bufferIndex){
     return;
   }
 
-  // Ignore DC and the mirrored half of the real-valued spectrum.
+  //calculate the phase angles for each FFT bin
+  // 1 to ignore DC and the mirrored half of the real-valued spectrum.
   for (uint16_t bin = 1; bin < FFT_SIZE / 2; ++bin) {
     phaseAngles[bin] = atan2f(fftInOut[bin * 2 + 1], fftInOut[bin * 2]);
   }
@@ -207,33 +223,22 @@ void runDSP(uint8_t bufferIndex){
     for (uint16_t bin = firstBin; bin < endBin; ++bin) {
       const float real = fftInOut[bin * 2];
       const float imaginary = fftInOut[bin * 2 + 1];
-      const float magnitude = sqrtf(real * real + imaginary * imaginary);
+      // Calculate the magnitude of the complex number (real, imaginary).
+      // Normalize the magnitude by the sum of the window to account for the windowing effect.
+      const float magnitude = sqrtf(real * real + imaginary * imaginary) * (1.0f / windowSum);
       magnitudeSum += magnitude * aWeighting[bin];
     }
-    const float bandMagnitude =
-        magnitudeSum / (endBin - firstBin) * getSpectrumBandGain(band);
-    const float magnitudeDb =
-        20.0f * log10f(fmaxf(bandMagnitude, SPECTRUM_MIN_MAGNITUDE) /
-                       SPECTRUM_REFERENCE_MAGNITUDE);
-    bandMagnitudesDb[band] = fmaxf(SPECTRUM_FLOOR_DB, magnitudeDb);
-    sortedBandMagnitudesDb[band] = bandMagnitudesDb[band];
+    const float bandMagnitude = magnitudeSum / (endBin - firstBin);
+    bandMagnitudes[band] = bandMagnitude;
   }
 
-  // The lower quartile provides a robust per-frame estimate of the spectrum floor.
-  std::sort(sortedBandMagnitudesDb,
-            sortedBandMagnitudesDb + spectrumBinCount);
-  float baselineDb = 0.0f;
-  for (uint16_t band = 0; band < BASELINE_BAND_COUNT; ++band) {
-    baselineDb += sortedBandMagnitudesDb[band];
-  }
-  baselineDb /= BASELINE_BAND_COUNT;
+  //Noise floor tracking and subtraction
+  floorTracker.process(bandMagnitudes);
 
   for (uint16_t band = 0; band < spectrumBinCount; ++band) {
-    const float peakDb = bandMagnitudesDb[band] - baselineDb -
-                         SPECTRUM_PEAK_GATE_DB;
     // Apply gain and clamp to the range [0, SPECTRUM_MAX_DB].
     // adjust the gain to control the visual representation of the spectrum.
-    energies[band] = fclampf(SPECTRUM_MAX_DB, 0.0f, peakDb) * getSpectrumBandGain(band);
+    energies[band] = toDecibels(bandMagnitudes[band]) * getSpectrumBandGain(band) + 30.0f;
   }
 
   //Convert one complex vector with length N/2 to one real spectrum vector with length N/2

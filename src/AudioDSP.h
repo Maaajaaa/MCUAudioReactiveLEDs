@@ -20,3 +20,4 @@ float getSpectrumBinLowHz(uint16_t index);
 float getSpectrumBinHighHz(uint16_t index);
 float getSpectrumBandGain(uint16_t index);
 bool setSpectrumBandGain(uint16_t index, float gain);
+float getNoiseFloorDb(uint16_t bandIndex);
