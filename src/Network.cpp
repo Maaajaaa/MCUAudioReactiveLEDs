@@ -149,6 +149,12 @@ void initNetworkFeaturesBlocking(){
   response->addHeader("Content-Encoding", "gzip");
   request->send(LittleFS, "/chart.js@4.5.0", "text/html", false);
   });
+  server.on("/uPlot@1.6.31", HTTP_GET, [](AsyncWebServerRequest *request){
+    request->send(LittleFS, "/uPlot@1.6.31", "application/javascript");
+  });
+  server.on("/uPlot@1.6.31.min.css", HTTP_GET, [](AsyncWebServerRequest *request){
+    request->send(LittleFS, "/uPlot@1.6.31.min.css", "text/css");
+  });
   server.on("/temperature", HTTP_GET, [](AsyncWebServerRequest *request){
     request->client()->setNoDelay(true);
     request->send(200, "text/plain", String(energies[0]));

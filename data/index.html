@@ -10,6 +10,8 @@ copies or substantial portions of the Software. -->
   <script
 src="/chart.js@4.5.0">
 </script>
+  <link rel="stylesheet" href="/uPlot@1.6.31.min.css">
+  <script src="/uPlot@1.6.31"></script>
   <style>
     body {
       min-width: 310px;
@@ -26,6 +28,24 @@ src="/chart.js@4.5.0">
     .chart-wrap {
       width: 100%;
       height: 320px;
+    }
+    .waterfall-wrap {
+      width: 100%;
+      height: 800px;
+    }
+    .waterfall-key {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      margin-top: 6px;
+    }
+    .waterfall-gradient {
+      width: min(320px, 55vw);
+      height: 12px;
+      border: 1px solid #b8c2cc;
+      border-radius: 3px;
+      background: linear-gradient(to right, #101820, #1e3c78, #23b4b4, #fae141, #dc3c32);
     }
     #gainCurve {
       display: block;
@@ -90,13 +110,26 @@ src="/chart.js@4.5.0">
     <button id="sendNoise" type="button" aria-pressed="false">Send noise: Off</button>
     <button id="pauseGraph" type="button" aria-pressed="false">Pause graph</button>
   </div>
+
   <h2>EQ curve (A-weighted)</h2>
   <canvas id="gainCurve" aria-label="Interactive per-band gain curve"></canvas>
   <p class="curve-help">Drag from either end to draw across all bands. Tap a point to adjust one band. Gain: 0 - 4x.</p>
+  
+  <h2>Spectrum waterfall</h2>
+  <div id="waterfallPlot" class="waterfall-wrap" aria-label="Spectrum waterfall, newest frame at the bottom"></div>
+  <p class="curve-help waterfall-key">
+    <span>0 dB</span><span class="waterfall-gradient" aria-hidden="true"></span>
+    <span>80 dB peak above spectral baseline</span>
+  </p>
 </body>
 
 
 <script>
+
+const WATERFALL_HISTORY_LENGTH = 160;
+if (!Number.isInteger(WATERFALL_HISTORY_LENGTH) || WATERFALL_HISTORY_LENGTH < 1) {
+  throw new RangeError('WATERFALL_HISTORY_LENGTH must be a positive integer');
+}
 
 let myBarChart;
 let bandGains = [];
@@ -108,6 +141,24 @@ let displayedSpectrum = [];
 let shadowSpectrum = [];
 let targetNoiseSpectrum = [];
 let displayedNoiseSpectrum = [];
+let waterfallPlot;
+let waterfallHistory = [];
+const waterfallStops = [
+  [16, 24, 32],
+  [30, 60, 120],
+  [35, 180, 180],
+  [250, 225, 65],
+  [220, 60, 50]
+];
+const waterfallColors = Array.from({ length: 81 }, (_, db) => {
+  const level = db / 80;
+  const lowerIndex = Math.min(3, Math.floor(level * 4));
+  const ratio = level * 4 - lowerIndex;
+  const lower = waterfallStops[lowerIndex];
+  const upper = waterfallStops[lowerIndex + 1];
+  return `rgb(${lower.map((channel, index) =>
+    Math.round(channel + (upper[index] - channel) * ratio)).join(',')})`;
+});
 let curveCanvas;
 let curveContext;
 let curvePointer = null;
@@ -116,6 +167,7 @@ let chartFramePending = false;
 
 function createSpectrumChart(bands, initialAnimationSpeed) {
   const labels = bands.map(band => band.label);
+  const bandPositions = bands.map((_, index) => index);
   bandGains = bands.map(band => Number(band.gain));
   animationSpeed = Math.max(0.1, Math.min(2, Number(initialAnimationSpeed) || 1));
   targetSpectrum = new Array(bands.length).fill(0);
@@ -123,6 +175,9 @@ function createSpectrumChart(bands, initialAnimationSpeed) {
   shadowSpectrum = new Array(bands.length).fill(0);
   targetNoiseSpectrum = new Array(bands.length).fill(null);
   displayedNoiseSpectrum = new Array(bands.length).fill(null);
+  waterfallHistory = Array.from(
+      { length: WATERFALL_HISTORY_LENGTH }, () => new Array(bands.length).fill(0));
+  createWaterfallPlot(labels, bandPositions);
 
   const ctx = document.getElementById('myBarChart').getContext('2d');
   myBarChart = new Chart(ctx, {
@@ -204,6 +259,102 @@ function createSpectrumChart(bands, initialAnimationSpeed) {
   curveCanvas.addEventListener('pointerup', endCurvePointer);
   curveCanvas.addEventListener('pointercancel', endCurvePointer);
   scheduleChartUpdate();
+}
+
+function createWaterfallPlot(labels, bandPositions) {
+  const plotElement = document.getElementById('waterfallPlot');
+  const bandCount = labels.length;
+
+  waterfallPlot = new uPlot({
+    width: plotElement.clientWidth,
+    height: plotElement.clientHeight,
+    scales: {
+      x: {
+        time: false,
+        auto: false,
+        range: () => [-0.5, bandCount - 0.5]
+      },
+      y: {
+        auto: false,
+        range: () => [-0.5, WATERFALL_HISTORY_LENGTH - 0.5]
+      }
+    },
+    axes: [{
+      label: 'Frequency band',
+      splits: plot => {
+        if (bandCount === 1) return [0];
+        const edgeMargin = Math.min(
+            Math.floor((bandCount - 1) / 2),
+            Math.ceil(40 / (plot.bbox.width / bandCount)));
+        const first = edgeMargin;
+        const last = bandCount - 1 - edgeMargin;
+        const labelCount = Math.min(
+            last - first + 1,
+            Math.max(2, Math.floor(plotElement.clientWidth / 115)));
+        if (labelCount === 1) return [first];
+        return Array.from({ length: labelCount }, (_, index) =>
+          Math.round(first + index * (last - first) / (labelCount - 1)));
+      },
+      values: (plot, values) => values.map(value =>
+        labels[Math.max(0, Math.min(bandCount - 1, Math.round(value)))] ?? '')
+    }, {
+      label: 'Frames ago',
+      values: (plot, values) => values.map(value =>
+        `${Math.max(0, Math.round(value))}`)
+    }],
+    series: [{}, { show: false }],
+    legend: { show: false },
+    cursor: { show: false },
+    plugins: [{
+      hooks: {
+        draw: [plot => {
+          const { ctx, bbox } = plot;
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(bbox.left, bbox.top, bbox.width, bbox.height);
+          ctx.clip();
+
+          for (let row = 0; row < waterfallHistory.length; row += 1) {
+            const y1 = plot.valToPos(row - 0.5, 'y', true);
+            const y2 = plot.valToPos(row + 0.5, 'y', true);
+            for (let column = 0; column < labels.length; column += 1) {
+              const x1 = plot.valToPos(column - 0.5, 'x', true);
+              const x2 = plot.valToPos(column + 0.5, 'x', true);
+              const value = waterfallHistory[row][column];
+              ctx.fillStyle = spectrumWaterfallColor(value);
+              ctx.fillRect(
+                  Math.floor(Math.min(x1, x2)),
+                  Math.floor(Math.min(y1, y2)),
+                  Math.ceil(Math.abs(x2 - x1)) + 1,
+                  Math.ceil(Math.abs(y2 - y1)) + 1);
+            }
+          }
+          ctx.restore();
+        }]
+      }
+    }]
+  }, [bandPositions, bandPositions], plotElement);
+  window.addEventListener('resize', resizeWaterfallPlot);
+}
+
+function spectrumWaterfallColor(value) {
+  const db = Number.isFinite(value) ? Math.max(0, Math.min(80, value)) : 0;
+  return waterfallColors[Math.round(db)];
+}
+
+function resizeWaterfallPlot() {
+  if (!waterfallPlot) return;
+  const plotElement = document.getElementById('waterfallPlot');
+  waterfallPlot.setSize({
+    width: plotElement.clientWidth,
+    height: plotElement.clientHeight
+  });
+}
+
+function addWaterfallFrame(spectrum) {
+  waterfallHistory.unshift(spectrum.slice());
+  waterfallHistory.pop();
+  waterfallPlot.redraw();
 }
 
 const dimmingShadowPlugin = {
@@ -516,6 +667,7 @@ function initWebSocket() {
         }
 
         targetSpectrum = Array.from(array).slice(0, bandCount);
+        addWaterfallFrame(targetSpectrum);
 
         if (sendNoise && array.length === bandCount * 2) {
           targetNoiseSpectrum = Array.from(array.slice(bandCount), value => -value);
