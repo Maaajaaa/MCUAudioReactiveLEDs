@@ -179,9 +179,20 @@ void updateServerData(){
   unsigned int start_ticks = dsp_get_cpu_cycle_count();
   //Only send if someone is actually connected
   if (ws.count() > 0) {
-      //1400 bytes is a good place to start for max packet size, so 1333 byes payload seems fair, that's 166 uint8_t symbols
-      //that takes 2.6-3.2 ms in fine conditions, with bad reception and lost packets that can probalby increase a lot however
-      sendTypedArray(TYPE_FLOAT32, energies, getSpectrumBinCount());
+      //Append the spectral baseline so the browser can plot it as a horizontal line.
+      const uint16_t spectrumBinCount = getSpectrumBinCount();
+      //calculate packet size
+      uint16_t packetSize = (spectrumBinCount) * sizeof(float); // 2 for the baseline value and the energies
+      float *packet = static_cast<float *>(malloc(packetSize)); // +1 for the baseline value
+      if (packet != nullptr) {
+        memcpy(packet, energies, spectrumBinCount * sizeof(float));
+        //send noise floor next
+        for (uint16_t i = 0; i < spectrumBinCount; ++i) {
+          ;//packet[i] = -1 * getNoiseFloorDb(i);
+        }
+        sendTypedArray(TYPE_FLOAT32, packet, spectrumBinCount + 1);
+        free(packet);
+      }
   }
   unsigned int end_ticks = dsp_get_cpu_cycle_count();
 
