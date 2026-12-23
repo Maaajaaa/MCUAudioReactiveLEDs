@@ -17,7 +17,6 @@ static float aWeighting[FFT_SIZE / 2];
 
 
 float phaseAngles[FFT_SIZE / 2];
-float energies[MAX_SPECTRUM_BINS];
 bool debug_dsp = false;
 bool debug_filterbank_outputs = false;
 //we need the sum of the window to normalize the output of the FFT into 0..1
@@ -28,7 +27,7 @@ static constexpr uint16_t spectrumBinCount =
 static uint16_t spectrumStartBin[spectrumBinCount];
 static uint16_t spectrumEndBin[spectrumBinCount];
 static float spectrumBandGains[spectrumBinCount];
-static float bandMagnitudes[spectrumBinCount];
+//float bandMagnitudes[spectrumBinCount];
 static portMUX_TYPE spectrumGainMux = portMUX_INITIALIZER_UNLOCKED;
 
 static constexpr float MIN_SPECTRUM_GAIN = 0.0f;
@@ -39,18 +38,26 @@ BandNoiseFloorTracker floorTracker(LOG_BIN_COUNT, 250, toMagnitude(SPECTRUM_FLOO
 
 
 static float aWeightingGain(float frequencyHz) {
-  const float frequencySquared = frequencyHz * frequencyHz;
-  const float numerator = 12194.0f * 12194.0f *
-                          frequencySquared * frequencySquared;
-  const float denominator =
-      (frequencySquared + 20.6f * 20.6f) *
-      sqrtf((frequencySquared + 107.7f * 107.7f) *
-            (frequencySquared + 737.9f * 737.9f)) *
-      (frequencySquared + 12194.0f * 12194.0f);
-  const float response = numerator / denominator;
-  const float decibels = 20.0f * log10f(response) + 2.0f;
-  return powf(10.0f, decibels / 20.0f);
+    if (frequencyHz <= 0.0f) {
+        return 0.0f;
+    }
+
+    const float f2 = frequencyHz * frequencyHz;
+    const float numerator = 12194.0f * 12194.0f * f2 * f2;
+    const float denominator =
+        (f2 + 20.6f * 20.6f) *
+        sqrtf((f2 + 107.7f * 107.7f) * (f2 + 737.9f * 737.9f)) *
+        (f2 + 12194.0f * 12194.0f);
+
+    // response * 10^(0.1f) / peakGain ≈ response / 0.919495f
+    constexpr float peakResponse = 0.919495f;
+    float normalized = (numerator / denominator) / peakResponse;
+
+    if (normalized < 0.0f) return 0.0f;
+    if (normalized > 1.0f) return 1.0f;
+    return normalized;
 }
+
 
 uint16_t getSpectrumBinCount() {
   return spectrumBinCount;
