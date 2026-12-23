@@ -18,4 +18,6 @@ float toMagnitude(float decibels);
 float lowPassFilter(float alpha, float y, float y_prev);
 
 // By Gemini: Fast integer-only HSV to RGB conversion (0-255 inputs)
-static RGBColour hsvToRgb(uint8_t h, uint8_t s, uint8_t v);
+RGBColour hsvToRgb(uint8_t h, uint8_t s, uint8_t v);
+
+RGBColour dimRGBColour(RGBColour color, uint8_t dimFactor);

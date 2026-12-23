@@ -92,6 +92,17 @@ float getNoiseFloorDb(uint16_t bandIndex) {
   return toDecibels(floorTracker.getFloor(bandIndex));
 }
 
+int BandFromHz(unsigned int Hz)
+{
+  for (uint16_t i = 0; i < LOG_BIN_COUNT; ++i) {
+    //if the frequency is greater than the start of the band, return that band index
+    if (Hz >= getSpectrumBinLowHz(i) && Hz <= getSpectrumBinHighHz(i)) {
+      return i; // Return the band index (0-based)
+    }
+  }
+  return -1; // Return an invalid band index if Hz is out of range
+}
+
 bool setSpectrumBandGain(uint16_t index, float gain) {
   if (index >= spectrumBinCount || !std::isfinite(gain) ||
       gain < MIN_SPECTRUM_GAIN || gain > MAX_SPECTRUM_GAIN) {
@@ -245,7 +256,7 @@ void runDSP(uint8_t bufferIndex){
   for (uint16_t band = 0; band < spectrumBinCount; ++band) {
     // Apply gain and clamp to the range [0, SPECTRUM_MAX_DB].
     // adjust the gain to control the visual representation of the spectrum.
-    energies[band] = toDecibels(bandMagnitudes[band]) * getSpectrumBandGain(band) + 30.0f;
+    energies[band] = toDecibels(bandMagnitudes[band]) * getSpectrumBandGain(band);
   }
 
   //Convert one complex vector with length N/2 to one real spectrum vector with length N/2

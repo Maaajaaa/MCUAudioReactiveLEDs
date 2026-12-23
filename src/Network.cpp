@@ -207,7 +207,10 @@ void updateServerData(){
       const size_t packetSize = packetValueCount * sizeof(float);
       float *packet = static_cast<float *>(malloc(packetSize));
       if (packet != nullptr) {
-        memcpy(packet, energies, spectrumBinCount * sizeof(float));
+        for(int i = 0; i < spectrumBinCount; i++){
+          packet[i] = energies[i] + 40;
+        }
+        //memcpy(packet, energies, spectrumBinCount * sizeof(float));
         if (includeNoise) {
           for (uint16_t i = 0; i < spectrumBinCount; ++i) {
             packet[spectrumBinCount + i] = getNoiseFloorDb(i);

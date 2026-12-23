@@ -1,17 +1,20 @@
 #include "Animation.h"
 
-#include <Arduino.h>
-#include <algorithm>
 #include <cmath>
+#include <algorithm>
+#include <Arduino.h>
 #include "freertos/FreeRTOS.h"
 #include <NeoPixelBus.h>
 #include <GaussianFilter1D.h>
 #include "AudioDSP.h"
+#include "TransientBandDetector.h"
 
 #define NUMPIXELS 51
 #define LINE_CASCADING 2
 #define SYMMETRIC_CASCADING 3
 #define SIGMA_FINAL_GAUSSIAN 0.2
+#define SMALL_LINE_CASCADING 4
+#define SMALL_LINE_LENGTH 10 //just a small effect for the mids
 //#define USE_GAUSSIAN_FILTERING
 
 static const int PIN_NEO_PIXEL = 2;
@@ -36,54 +39,13 @@ static float inputScalarMax = 8.0f;
 float energies[LOG_BIN_COUNT];
 float bandMagnitudes[LOG_BIN_COUNT];
 
+BandTransientDetector<LOG_BIN_COUNT> detector;
+
 static constexpr float MIN_ANIMATION_SPEED = 0.1f;
 static constexpr float MAX_ANIMATION_SPEED = 2.0f;
 static float animationSpeed = 1.0f;
 static portMUX_TYPE animationSpeedMux = portMUX_INITIALIZER_UNLOCKED;
-static int outputMode = SYMMETRIC_CASCADING;
-
-constexpr std::array<RGBColour, 32> BAND_COLORS = {{
-  //the vivid descriptions stem from gemini...
-    // --- SUB-BASS & BASS (Bands 0–7: Deep, heavy reds, purples, and blues) ---
-    {110,   0, 255}, // 0: Ultraviolet (Sub-bass rumble)
-    { 75,   0, 255}, // 1: Indigo
-    {255,   0,   0}, // 2: Pure Red (Kick drum punch)
-    {255,  20,  45}, // 3: Laser Coral
-    {255,   0,  65}, // 4: Crimson Rose
-    {255,  35,   0}, // 5: Scarlet
-    {  0,   0, 255}, // 6: Pure Blue (Bassline)
-    {  0,  45, 255}, // 7: Royal Blue
-
-    // --- LOW MIDS (Bands 8–15: Warm oranges, magentas, and violets) ---
-    {145,   0, 255}, // 8: Violet
-    {255,   0, 255}, // 9: Magenta
-    {255,   0, 195}, // 10: Electric Flamingo
-    {255,   0, 150}, // 11: Hot Pink
-    {255,  70,   0}, // 12: Deep Orange
-    {255, 110,   0}, // 13: Tangerine
-    {255, 110,  80}, // 14: Peach / Soft Coral
-    {185, 100, 255}, // 15: Lavender
-
-    // --- UPPER MIDS / VOCALS (Bands 16–23: Greens, golds, and warm yellows) ---
-    {255, 150,   0}, // 16: Amber
-    {255, 190,   0}, // 17: Gold
-    {255, 220,   0}, // 18: Yellow
-    {230, 255,   0}, // 19: Warm Lemon
-    {150, 255,   0}, // 20: Chartreuse
-    { 75, 255,   0}, // 21: Lime
-    {  0, 255,   0}, // 22: Pure Green
-    {  0, 255,  65}, // 23: Emerald
-
-    // --- PRESENCE & TREBLE (Bands 24–31: Crisp aquas, cyans, and bright pastels) ---
-    {  0, 255, 140}, // 24: Mint Green
-    {100, 255, 175}, // 25: Seafoam Pastel
-    {  0, 255, 200}, // 26: Turquoise
-    {  0, 255, 255}, // 27: Cyan
-    {  0, 230, 255}, // 28: Electric Teal
-    {  0, 190, 255}, // 29: Ice Blue
-    {  0, 115, 255}, // 30: Azure
-    {100, 185, 255}  // 31: Sky Pastel (Hi-hats / cymbals)
-}};
+static int outputMode = SMALL_LINE_CASCADING;
 
 static RGBColour pixelArray[NUMPIXELS];
 static RGBColour pixelArrayOld[NUMPIXELS];
@@ -130,7 +92,11 @@ void displayAnimation() {
   //discrete colour method
   //RGBColour nextPixel = bandsToColour(energies);
   //old method
-  RGBColour nextPixel = colorBandMixing(bandMagnitudes);
+  //RGBColour nextPixel = colorBandMixing(bandMagnitudes);
+
+  detector.updateFromDb(energies, 1024, 50000.0f);
+
+  RGBColour nextPixel = detector.getMidHighColor(4); // Ignore spikes below 20
 
   updateStrongestFrame(nextPixel, strongestFrameScore, strongestFrame);
 
@@ -147,6 +113,22 @@ void displayAnimation() {
     
     //apply cascading animation to pixel array
     updatePixelArray(nextPixel, pixelArray, animationSteps);
+
+    //apply instrument effects to pixel array
+    runInstrumentEffects(pixelArray);
+
+    //Check for DJ scratches
+    int8_t scratch = detector.getScratchIntensity();
+    if (scratch > 45) {
+      Serial.print("Scratch detected! Intensity: ");
+      Serial.println(scratch);
+      // Trigger random mixing of pixels for a scratch effect
+      float scratchEffectIntensity = 1.0f; // Adjust this value to control the intensity of the scratch effect
+      int pixelsToScramble = (static_cast<float>(NUMPIXELS) * static_cast<float>(scratch) / 256.0f)*scratchEffectIntensity;
+      for(int i = 0; i < pixelsToScramble; i++) {
+          pixelArray[random(NUMPIXELS)] = pixelArray[random(NUMPIXELS)];
+      }
+    }
     
     //apply filter and apply array to pixels
     //caching arrays to use 3 separate 1d gaussian blur fliters
@@ -155,11 +137,17 @@ void displayAnimation() {
     uint8_t blues[NUMPIXELS];
 
     //apply low pass filter
-    for (int i = 0; i < NUMPIXELS; i++) {
+    for (int i = 0; i < SMALL_LINE_LENGTH; i++) {
       RGBColour filteredCol = lowPassFilterRGB(pixelArray[i], pixelArrayOld[i]);
       reds[i] = filteredCol.r;
       greens[i] = filteredCol.g;
       blues[i] = filteredCol.b;
+    }
+    //don't apply low pass on the new effects
+    for(int i = SMALL_LINE_LENGTH; i < NUMPIXELS; i++){
+      reds[i] = pixelArray[i].r;
+      greens[i] = pixelArray[i].g;
+      blues[i] = pixelArray[i].b;
     }
 
     //apply gaussian filter for each colour
@@ -177,6 +165,40 @@ void displayAnimation() {
     strip.Show();
   }
 }
+
+void runInstrumentEffects(RGBColour pixelArray[])
+{
+  // 2. Read individual instrument triggers (0 to 127)
+  int8_t kick  = detector.getKickIntensity();
+  int8_t snare = detector.getSnareIntensity();
+  int8_t hihat = detector.getHiHatIntensity();
+  int8_t subBass = detector.getSubBassIntensity();
+  int8_t clap = detector.getClapIntensity();
+
+  int interval = (NUMPIXELS - SMALL_LINE_LENGTH) / 5;
+
+  //0: Ultraviolet (Sub-bass rumble)
+  pixelArray[NUMPIXELS-1] = { dimRGBColour(BAND_COLORS[0], subBass) };
+
+  // 2: Pure Red (Kick drum punch)
+  pixelArray[NUMPIXELS - interval] = { dimRGBColour(BAND_COLORS[2], kick) };
+  
+  // 11 Hot Pink High hat
+  pixelArray[NUMPIXELS - interval* 2] = { dimRGBColour(BAND_COLORS[7], hihat) };
+
+  //26 Turquoise Snare
+  pixelArray[NUMPIXELS - interval * 3] = { dimRGBColour(BAND_COLORS[26], snare) };
+
+  //17 Gold Clap  
+  pixelArray[NUMPIXELS - interval * 4] = { dimRGBColour(BAND_COLORS[17], clap) };
+  
+  if(kick > 100 || snare > 100 || hihat > 100 || subBass > 100 || clap > 100) {
+    //Serial.printf("Instrument Intensities - Kick: %d, Snare: %d, HiHat: %d, SubBass: %d, Clap: %d\n", kick, snare, hihat, subBass, clap);
+  }
+  // 4. You still have full access to the raw per-band int8_t array
+  //const int8_t* allBandRates = detector.getRates();
+}
+
 
 
 void stripBootAnimation(){
@@ -295,6 +317,14 @@ void updatePixelArray(RGBColour nextPixel, RGBColour pixelArray[NUMPIXELS], int 
         pixelArray[centerPixel] = { nextPixel.r, nextPixel.g, nextPixel.b };
         break;
       }
+      case SMALL_LINE_CASCADING:
+        //cascade
+        for (int i = SMALL_LINE_LENGTH - 1; i > 0; i--) {
+          pixelArray[i] = pixelArray[i - 1];
+        }
+        //set 0th pixel
+        pixelArray[0] = nextPixel;
+        break;
     }
   }
 }
