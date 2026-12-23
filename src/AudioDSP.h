@@ -9,7 +9,8 @@ constexpr float SPECTRUM_MIN_DB = 0.0f;
 constexpr float SPECTRUM_MAX_DB = 80.0f;
 
 extern float phaseAngles[FFT_SIZE / 2];
-extern float energies[MAX_SPECTRUM_BINS];
+extern float energies[LOG_BIN_COUNT];
+extern float bandMagnitudes[LOG_BIN_COUNT];
 extern bool debug_dsp;
 extern bool debug_filterbank_outputs;
 
