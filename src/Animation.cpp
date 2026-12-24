@@ -94,7 +94,7 @@ void displayAnimation() {
   //old method
   //RGBColour nextPixel = colorBandMixing(bandMagnitudes);
 
-  detector.updateFromDb(energies, 1024, 50000.0f);
+  detector.updateFromDb(energies, FFT_SIZE, SAMPLE_RATE);
 
   RGBColour nextPixel = detector.getMidHighColor(4); // Ignore spikes below 20
 
@@ -137,18 +137,18 @@ void displayAnimation() {
     uint8_t blues[NUMPIXELS];
 
     //apply low pass filter
-    for (int i = 0; i < SMALL_LINE_LENGTH; i++) {
+    for (int i = 0; i < NUMPIXELS; i++) {
       RGBColour filteredCol = lowPassFilterRGB(pixelArray[i], pixelArrayOld[i]);
       reds[i] = filteredCol.r;
       greens[i] = filteredCol.g;
       blues[i] = filteredCol.b;
     }
     //don't apply low pass on the new effects
-    for(int i = SMALL_LINE_LENGTH; i < NUMPIXELS; i++){
-      reds[i] = pixelArray[i].r;
-      greens[i] = pixelArray[i].g;
-      blues[i] = pixelArray[i].b;
-    }
+    // for(int i = SMALL_LINE_LENGTH; i < NUMPIXELS; i++){
+    //   reds[i] = pixelArray[i].r;
+    //   greens[i] = pixelArray[i].g;
+    //   blues[i] = pixelArray[i].b;
+    // }
 
     //apply gaussian filter for each colour
     #ifdef USE_GAUSSIAN_FILTERING 
@@ -174,6 +174,41 @@ void runInstrumentEffects(RGBColour pixelArray[])
   int8_t hihat = detector.getHiHatIntensity();
   int8_t subBass = detector.getSubBassIntensity();
   int8_t clap = detector.getClapIntensity();
+
+  //get max vals
+  static unsigned long lastPrint = millis();
+  static int8_t kickMax = 0.0f;
+  static int8_t snareMax = 0.0f;
+  static int8_t hihatMax = 0.0f;
+  static int8_t subBassMax = 0.0f;
+  static int8_t clapMax = 0.0f;
+
+  if(kick > kickMax){
+    kickMax = kick;
+  }
+  if(snare > snareMax){
+    snareMax = snare;
+  }
+  if(hihat > hihatMax){
+    hihatMax = hihat;
+  }
+  if(subBass > subBassMax){
+    subBassMax= subBass;
+  }
+  if(clap > clapMax){
+    clapMax = clap;
+  }
+
+  if(millis() - lastPrint > 10000){
+    lastPrint = millis();
+    Serial.printf("Instrument max Intensities - Kick: %d, Snare: %d, HiHat: %d, SubBass: %d, Clap: %d\n", 
+      kickMax, snareMax, hihatMax, subBassMax, clapMax);
+    kickMax = 0.0f;
+    snareMax = 0.0f;
+    hihatMax = 0.0f;
+    subBassMax = 0.0f;
+    clapMax = 0.0f;
+  }
 
   int interval = (NUMPIXELS - SMALL_LINE_LENGTH) / 5;
 

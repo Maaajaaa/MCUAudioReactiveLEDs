@@ -11,7 +11,7 @@
 
   float toMagnitude(float decibels)
   {
-    return std::pow(10.0f, decibels / 10.0f);
+    return std::pow(10.0f, decibels / 20.0f);
   }
 
 RGBColour hsvToRgb(uint8_t h, uint8_t s, uint8_t v)
