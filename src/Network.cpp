@@ -208,7 +208,7 @@ void updateServerData(){
       float *packet = static_cast<float *>(malloc(packetSize));
       if (packet != nullptr) {
         for(int i = 0; i < spectrumBinCount; i++){
-          packet[i] = energies[i] + 40;
+          packet[i] = energies[i] + 60.0f;
         }
         //memcpy(packet, energies, spectrumBinCount * sizeof(float));
         if (includeNoise) {

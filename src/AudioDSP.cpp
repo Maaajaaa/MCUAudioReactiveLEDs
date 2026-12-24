@@ -154,6 +154,7 @@ bool initializeDSP() {
   } else {
     const float maxBinExclusive = FFT_SIZE / 2.0f;
     const float logMaxBin = logf(maxBinExclusive);
+    //ignore bin 1 as it contains DC and Nyquist
     uint16_t previousEdge = 1;
     for (uint16_t i = 0; i < spectrumBinCount; ++i) {
       const uint16_t bandsRemaining = spectrumBinCount - i - 1;
@@ -192,13 +193,11 @@ void runDSP(uint8_t bufferIndex){
 
   //apply hamming window and copy over "old" data
   for(uint32_t i = 0; i < FFT_SLICE_SIZE; i++){
-    //even indices (and 0) get the value
-    //multiply by 8 to scale the values up (otherwise the sound is too quiet)
-    const float sample = samples[i];
-    framePower += sample * sample;
-    fftInOut[i*2] = sample * window [i];
-    //odd indices are the complex part and thus 0
-    fftInOut[i*2+1] = 0.0f;
+    
+    // Most 24-bit I2S mics (e.g., INMP441) left-align 24 bits inside a 32-bit word
+    float normalized = (float)(samples[i] >> 8);// / 8388608.0f;
+    framePower += normalized * normalized;
+    fftInOut[i] = normalized * window [i];
   }
   // The FFT input is now local, so the captured frame can be reused.
   releaseCaptureBuffer(bufferIndex);
@@ -216,15 +215,22 @@ void runDSP(uint8_t bufferIndex){
 
   esp_err_t ret;
   //run FFT
-  ret = dsps_fft2r_fc32(fftInOut, FFT_SIZE);
+  ret = dsps_fft2r_fc32(fftInOut, FFT_SIZE >> 1);
   if (ret  != ESP_OK) {
     Serial.printf("FAILED to run FFT4R. Error = %i", ret);
     return;
   }
   // Bit reverse
-  ret = dsps_bit_rev2r_fc32(fftInOut, FFT_SIZE);
+  ret = dsps_bit_rev2r_fc32(fftInOut, FFT_SIZE >> 1);
   if (ret  != ESP_OK) {
     Serial.printf("FAILED to run dsps_bit_rev4r_fc32. Error = %i", ret);
+    return;
+  }
+
+  //Convert one complex vector with length N/2 to one real spectrum vector with length N/2
+  ret = dsps_cplx2real_fc32(fftInOut, FFT_SIZE >> 1);
+  if (ret  != ESP_OK) {
+    Serial.printf("FAILED to run dsps_cplx2real_fc32. Error = %i", ret);
     return;
   }
 
@@ -235,7 +241,7 @@ void runDSP(uint8_t bufferIndex){
   }
 
   for (uint16_t band = 0; band < spectrumBinCount; ++band) {
-    float magnitudeSum = 0.0f;
+    float powerSum = 0.0f;
     const uint16_t firstBin = spectrumStartBin[band];
     const uint16_t endBin = spectrumEndBin[band];
     for (uint16_t bin = firstBin; bin < endBin; ++bin) {
@@ -243,10 +249,10 @@ void runDSP(uint8_t bufferIndex){
       const float imaginary = fftInOut[bin * 2 + 1];
       // Calculate the magnitude of the complex number (real, imaginary).
       // Normalize the magnitude by the sum of the window to account for the windowing effect.
-      const float magnitude = sqrtf(real * real + imaginary * imaginary) * (1.0f / windowSum);
-      magnitudeSum += magnitude * aWeighting[bin];
+      const float magnitude = sqrtf(real * real + imaginary * imaginary) * (2.0f / windowSum);
+      powerSum += (magnitude * aWeighting[bin]) * (magnitude * aWeighting[bin]);
     }
-    const float bandMagnitude = magnitudeSum / (endBin - firstBin);
+    const float bandMagnitude = sqrtf(powerSum / (endBin - firstBin));
     bandMagnitudes[band] = bandMagnitude;
   }
 
@@ -257,13 +263,6 @@ void runDSP(uint8_t bufferIndex){
     // Apply gain and clamp to the range [0, SPECTRUM_MAX_DB].
     // adjust the gain to control the visual representation of the spectrum.
     energies[band] = toDecibels(bandMagnitudes[band]) * getSpectrumBandGain(band);
-  }
-
-  //Convert one complex vector with length N/2 to one real spectrum vector with length N/2
-  ret = dsps_cplx2real_fc32(fftInOut, FFT_SIZE);
-  if (ret  != ESP_OK) {
-    Serial.printf("FAILED to run dsps_cplx2real_fc32. Error = %i", ret);
-    return;
   }
 
   unsigned int end_dsp = dsp_get_cpu_cycle_count();

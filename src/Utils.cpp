@@ -6,7 +6,7 @@
 
   float toDecibels(float magnitude)
   {
-    return 10.0f * std::log10(magnitude);
+    return 20.0f * std::log10(magnitude + 1e-9);
   }
 
   float toMagnitude(float decibels)
@@ -38,6 +38,9 @@ RGBColour hsvToRgb(uint8_t h, uint8_t s, uint8_t v)
 
 RGBColour dimRGBColour(RGBColour color, uint8_t dimFactor)
 {
+  if(dimFactor < 30){
+    dimFactor = 0;
+  }
   float fdimFactor = static_cast<float>(dimFactor) / 255.0f;
   //if its negative set to 0.0
   fdimFactor = std::fmaxf(0.0f, fdimFactor);
