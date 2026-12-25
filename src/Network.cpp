@@ -17,12 +17,17 @@ static AsyncWebServer server(80);
 static AsyncWebSocket ws("/ws");
 static bool debug_server_speed = false;
 static std::atomic<bool> sendNoise{false};
+static constexpr uint8_t FRAMES_PER_PACKET = 4;
+static uint16_t frameBuffer[FRAMES_PER_PACKET * 2 * MAX_SPECTRUM_BINS];
+static uint8_t bufferedFrames = 0;
+static bool bufferedNoise = false;
 
 enum ArrayType : uint8_t {
   TYPE_FLOAT32 = 1,
   TYPE_FLOAT64 = 2,
   TYPE_INT64 = 3,
-  TYPE_UINT64 = 4
+  TYPE_UINT64 = 4,
+  TYPE_UINT16 = 5
 };
 
 template <typename T>
@@ -31,6 +36,7 @@ static void sendTypedArray(ArrayType type, const T *data, size_t count) {
   const size_t totalBytes = 1 + dataBytes;
   uint8_t *buffer = static_cast<uint8_t *>(malloc(totalBytes));
   if (buffer == nullptr) {
+    Serial.println("Unable to allocate WebSocket data packet");
     return;
   }
 
@@ -38,6 +44,19 @@ static void sendTypedArray(ArrayType type, const T *data, size_t count) {
   memcpy(buffer + 1, data, dataBytes);
   ws.binaryAll(buffer, totalBytes);
   free(buffer);
+}
+
+static uint16_t encodeDb(float db) {
+  if (!std::isfinite(db)) {
+    db = -80.0f;
+  } else if (db < -80.0f) {
+    db = -80.0f;
+  } else if (db > 80.0f) {
+    db = 80.0f;
+  }
+
+  const float scaled = (db + 80.0f) * (65535.0f / 160.0f);
+  return static_cast<uint16_t>(scaled + 0.5f);
 }
 
 static void handleSpectrumGainMessage(const uint8_t *data, size_t length) {
@@ -186,6 +205,8 @@ void initNetworkFeaturesBlocking(){
     }
     response->print("],\"animationSpeed\":");
     response->print(String(getAnimationSpeed(), 2));
+    response->print(",\"frameIntervalMs\":");
+    response->print(String(1000.0f * FFT_SIZE / SAMPLE_RATE, 3));
     response->print("}");
     request->send(response);
   });
@@ -199,26 +220,34 @@ void updateServerData(){
   unsigned int start_ticks = dsp_get_cpu_cycle_count();
   //Only send if someone is actually connected
   if (ws.count() > 0) {
-      //Append the noise floor when requested.
-      const uint16_t spectrumBinCount = getSpectrumBinCount();
-      const bool includeNoise = sendNoise.load();
-      const uint16_t packetValueCount =
-          spectrumBinCount * (includeNoise ? 2 : 1);
-      const size_t packetSize = packetValueCount * sizeof(float);
-      float *packet = static_cast<float *>(malloc(packetSize));
-      if (packet != nullptr) {
-        for(int i = 0; i < spectrumBinCount; i++){
-          packet[i] = energies[i] + 60.0f;
-        }
-        //memcpy(packet, energies, spectrumBinCount * sizeof(float));
-        if (includeNoise) {
-          for (uint16_t i = 0; i < spectrumBinCount; ++i) {
-            packet[spectrumBinCount + i] = getNoiseFloorDb(i);
-          }
-        }
-        sendTypedArray(TYPE_FLOAT32, packet, packetValueCount);
-        free(packet);
+    const uint16_t spectrumBinCount = getSpectrumBinCount();
+    const bool includeNoise = sendNoise.load();
+    const uint16_t frameValueCount =
+        spectrumBinCount * (includeNoise ? 2 : 1);
+
+    if (includeNoise != bufferedNoise) {
+      bufferedFrames = 0;
+      bufferedNoise = includeNoise;
+    }
+
+    uint16_t *frame = frameBuffer + bufferedFrames * frameValueCount;
+    for (uint16_t i = 0; i < spectrumBinCount; ++i) {
+      frame[i] = encodeDb(energies[i]);
+    }
+    if (includeNoise) {
+      for (uint16_t i = 0; i < spectrumBinCount; ++i) {
+        frame[spectrumBinCount + i] = encodeDb(getNoiseFloorDb(i));
       }
+    }
+
+    ++bufferedFrames;
+    if (bufferedFrames == FRAMES_PER_PACKET) {
+      sendTypedArray(TYPE_UINT16, frameBuffer,
+                     static_cast<size_t>(frameValueCount) * FRAMES_PER_PACKET);
+      bufferedFrames = 0;
+    }
+  } else {
+    bufferedFrames = 0;
   }
   unsigned int end_ticks = dsp_get_cpu_cycle_count();
 
